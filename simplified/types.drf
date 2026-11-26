@@ -1,0 +1,51 @@
+// A program that exercises i16, f64 and C-style char. Expected exit: 42.
+
+i16 narrow() {
+    i16 x = 32767;
+    x = x + 1;              // wraps when stored back into i16
+    return x;
+}
+
+i16 add(i16 a, i16 b) {
+    return a + b;
+}
+
+f64 half(f64 x) {
+    return x / 2.0;
+}
+
+f64 mix(i16 a, f64 b, char c, i32 d) {
+    return a + b + c + d;
+}
+
+char letter() {
+    char c = 'A';
+    return c;
+}
+
+i32 main() {
+    i16 n = narrow();
+    if (n != -32768) { return 1; }
+    if (add(300, 40) != 340) { return 2; }
+    if (half(9.0) != 4.5) { return 3; }
+    if (letter() != 65) { return 4; }
+
+    char nl = '\n';
+    if (nl != 10) { return 5; }
+
+    f64 mixed = 1 + 2.5;    // integer operand adapts to f64
+    if (mixed != 3.5) { return 6; }
+
+    i32 trunc = 3.9;        // double converts back to i32
+    if (trunc != 3) { return 7; }
+
+    f64 from_int = 5;
+    if (from_int > 6) { return 8; }
+
+    if (mix(-2, 1.5, 'A', 3) != 67.5) { return 9; }
+
+    char high = 200;        // signed char stores the low byte, then sign-extends
+    if (high != -56) { return 10; }
+
+    return 42;
+}

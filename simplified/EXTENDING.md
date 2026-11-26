@@ -458,8 +458,9 @@ This is another good example of a feature that changes the frontend only.
 
 ## 4b. Add a real narrow type such as `i16`
 
-First add the token: `TOK_I16` in `TokenType`, recognise `"i16"` in
-`next_token`, and add it to `token_type_name`.
+`i16` is now implemented in `simplified/minicc.c`; this section describes the
+design it uses. First add the token: `TOK_I16` in `TokenType`, recognise
+`"i16"` in `next_token`, and add it to `token_type_name`.
 
 This is where you need to decide semantics before writing code:
 

@@ -31,9 +31,9 @@ Add `-macos` when assembling/linking on macOS (it prefixes symbols with `_`).
 ## Language
 
 ```c
-int main() {
-    int x = 5;
-    int y = 7;
+i32 main() {
+    i32 x = 5;
+    i32 y = 7;
 
     if (x < y) {
         return x + y;
@@ -43,9 +43,24 @@ int main() {
 }
 ```
 
-Supported: `int`, `+ - * /`, `< > == !=`, variables, assignment, `if`/`else`,
-functions, parameters, calls and recursion. There are no loops, pointers,
-strings, or other types.
+Supported types:
+
+- `i32` — 32-bit signed integer
+- `i16` — 16-bit signed integer (sign-extended on load, truncated on store)
+- `char` — signed C-style 8-bit character
+- `f64` — 64-bit IEEE double
+
+Supported: `+ - * /`, `< > == !=`, integer, floating-point (`1.5`, `2e3`) and
+character (`'A'`, `'\n'`) literals, variables, assignment, `if`/`else`,
+functions, parameters, calls and recursion. Mixed integer/`f64` expressions
+convert the integer operand to a double. Narrow integers are stored at their
+declared width but arithmetic is done at 32 bits.
+
+There are no loops, pointers, strings, casts, or unsigned types. `i8`, `i64`,
+`f32`, and `str` are reserved but not implemented yet.
+
+See `types.drf` for a program that exercises all four implemented types; it
+should exit with code `42`.
 
 ## Reading order
 

@@ -6,9 +6,10 @@
  * toolchain.
  *
  * Supported language features:
- *   - one integer type: int
+ *   - types: i32, i16, f64 and signed char
  *   - arithmetic: + - * /
  *   - comparisons: < > == !=
+ *   - integer, floating-point and character literals
  *   - local variables and assignment
  *   - if / else
  *   - functions, parameters, calls and recursion
@@ -42,15 +43,29 @@
  * ================================================================ */
 
 typedef enum {
+    /* types */
+
+    TOK_I8,
+    TOK_I16,
+    TOK_I32,
+    TOK_I64,
+
+    TOK_F32,
+    TOK_F64,
+
+    TOK_STR,
+    TOK_CHAR,
+
     /* keywords */
-    TOK_INT,
     TOK_IF,
     TOK_ELSE,
     TOK_RETURN,
 
     /* literals */
-    TOK_IDENT,
+    TOK_IDENT,  // name of the type "identifier"
     TOK_NUM,
+    TOK_FNUM,
+    TOK_CHARLIT,
 
     /* arithmetic */
     TOK_PLUS,
@@ -91,9 +106,44 @@ typedef enum {
 typedef struct {
     TokenType type;             /* what kind of token this is */
     char name[MAX_NAME];        /* text of the token, for errors */
-    int value;                  /* numeric value, only for TOK_NUM */
+    int value;                  /* integer value, for TOK_NUM/TOK_CHARLIT */
+    double double_value;        /* value of a TOK_FNUM literal */
     int line;                   /* source line where it appeared */
 } Token;
+
+/*
+ * The types MiniC can store and pass around.
+ *
+ * i16 and char are signed: they are sign-extended when loaded and truncated
+ * when stored, while arithmetic is performed at 32 bits. f64 uses 8-byte
+ * slots and IEEE double-precision operations.
+ */
+typedef enum {
+    TYPE_I32,
+    TYPE_I16,
+    TYPE_CHAR,
+    TYPE_F64
+} Type;
+
+static int is_float_type(Type type) {
+    return type == TYPE_F64;
+}
+
+static int type_size(Type type) {
+    return is_float_type(type) ? 8 : 4;
+}
+
+static const char *type_name(Type type) {
+    switch (type) {
+    case TYPE_I32:  return "i32";
+    case TYPE_I16:  return "i16";
+    case TYPE_CHAR: return "char";
+    case TYPE_F64:  return "f64";
+    }
+    return "unknown type";
+}
+
+static Type parse_type(void);
 
 /* ================================================================
  * ABSTRACT SYNTAX TREE
@@ -126,15 +176,16 @@ typedef struct {
  */
 typedef enum {
     NODE_PROGRAM,               /* the whole file: a list of functions */
-    NODE_FUNCTION,              /* int name(params) { body } */
+    NODE_FUNCTION,              /* i32 name(params) { body } */
     NODE_BLOCK,                 /* { statements... } */
     NODE_RETURN,                /* return expression; */
     NODE_IF,                    /* if (condition) { ... } else { ... } */
-    NODE_VAR_DECL,              /* int name = expression; */
+    NODE_VAR_DECL,              /* i32 name = expression; */
     NODE_ASSIGN,                /* name = expression; */
     NODE_BINARY,                /* left op right */
     NODE_CALL,                  /* name(arguments...) */
-    NODE_NUMBER,                /* an integer literal such as 42 */
+    NODE_NUMBER,                /* an integer or character literal */
+    NODE_FNUMBER,               /* a floating-point literal such as 1.5 */
     NODE_IDENTIFIER,            /* a variable name such as x */
     NODE_EXPRESSION_STATEMENT   /* expression; (for example a call) */
 } NodeType;
@@ -169,13 +220,17 @@ struct ASTNode {
 
         /*
          * NODE_FUNCTION
-         * name       - function name, copied out of the token
-         * parameters - up to MAX_PARAMETERS parameter names
-         * body       - a NODE_BLOCK holding the statements
+         * name            - function name, copied out of the token
+         * parameters      - up to MAX_PARAMETERS parameter names
+         * parameter_types - type of each parameter
+         * return_type     - type returned by this function
+         * body            - a NODE_BLOCK holding the statements
          */
         struct {
             char name[MAX_NAME];
             char parameters[MAX_PARAMETERS][MAX_NAME];
+            Type parameter_types[MAX_PARAMETERS];
+            Type return_type;
             int parameter_count;
             ASTNode *body;
         } function;
@@ -211,11 +266,12 @@ struct ASTNode {
 
         /*
          * NODE_VAR_DECL
-         * `initializer` is NULL for `int x;` and points to an expression
-         * for `int x = 10;`.
+         * `initializer` is NULL for `i32 x;` and points to an expression
+         * for `i32 x = 10;`. `type` controls the load/store width.
          */
         struct {
             char name[MAX_NAME];
+            Type type;
             ASTNode *initializer;
         } var_decl;
 
@@ -251,11 +307,20 @@ struct ASTNode {
 
         /*
          * NODE_NUMBER
-         * The value of an integer literal.
+         * The value of an integer or character literal.
          */
         struct {
             int value;
         } number;
+
+        /*
+         * NODE_FNUMBER
+         * The value of a floating-point literal. Constants are collected in
+         * a pool and emitted into the assembly's data section.
+         */
+        struct {
+            double value;
+        } float_number;
 
         /*
          * NODE_IDENTIFIER
@@ -301,12 +366,51 @@ static FILE *output;            /* where generated assembly is written */
  */
 typedef struct {
     char name[MAX_NAME];
+    Type type;
     int offset;
 } Local;
 
 static Local locals[MAX_LOCALS];
 static int local_count;         /* how many locals are currently registered */
 static int frame_size;          /* bytes needed for locals, before alignment */
+
+/* The whole parsed program, used to look up function signatures. */
+static ASTNode *program_root;
+
+/*
+ * Floating-point literals cannot be encoded as immediate operands, so they
+ * are gathered here and emitted once as constants after the functions.
+ */
+#define MAX_FLOAT_LITERALS 128
+
+/* Defined in the errors section below. */
+static void error(const char *format, ...);
+
+static double float_literals[MAX_FLOAT_LITERALS];
+static int float_literal_count;
+
+static int add_float_literal(double value) {
+    int i;
+
+    for (i = 0; i < float_literal_count; i++) {
+        if (float_literals[i] == value) {
+            return i;
+        }
+    }
+
+    if (float_literal_count >= MAX_FLOAT_LITERALS) {
+        error("too many floating-point literals");
+    }
+
+    float_literals[float_literal_count] = value;
+    return float_literal_count++;
+}
+
+static const char *float_label(int index) {
+    static char buffer[32];
+    snprintf(buffer, sizeof(buffer), ".Lfloat%d", index);
+    return buffer;
+}
 
 /* ================================================================
  * ERRORS AND MEMORY
@@ -373,8 +477,28 @@ static void next_token(void) {
         return;
     }
 
-    /* Integer literal: build the value digit by digit. */
-    if (isdigit((unsigned char)source[source_position])) {
+    /*
+     * Numeric literal. A '.' or an exponent makes it a floating-point
+     * literal; otherwise it is built digit by digit as an integer.
+     */
+    if (isdigit((unsigned char)source[source_position]) ||
+        (source[source_position] == '.' &&
+         isdigit((unsigned char)source[source_position + 1]))) {
+        int end = source_position;
+
+        while (isdigit((unsigned char)source[end])) {
+            end++;
+        }
+
+        if (source[end] == '.' || source[end] == 'e' || source[end] == 'E') {
+            char *after;
+            token.type = TOK_FNUM;
+            token.double_value = strtod(source + source_position, &after);
+            snprintf(token.name, MAX_NAME, "%g", token.double_value);
+            source_position = (int)(after - source);
+            return;
+        }
+
         token.type = TOK_NUM;
         token.value = 0;
         while (isdigit((unsigned char)source[source_position])) {
@@ -383,6 +507,40 @@ static void next_token(void) {
             source_position++;
         }
         snprintf(token.name, MAX_NAME, "%d", token.value);
+        return;
+    }
+
+    /* C-style character literal, including a few simple escapes. */
+    if (source[source_position] == '\'') {
+        int value;
+
+        source_position++;
+        if (source[source_position] == '\\') {
+            source_position++;
+            switch (source[source_position++]) {
+            case 'n': value = '\n'; break;
+            case 't': value = '\t'; break;
+            case 'r': value = '\r'; break;
+            case '0': value = '\0'; break;
+            case '\\': value = '\\'; break;
+            case '\'': value = '\''; break;
+            case '"': value = '"'; break;
+            default:
+                error("unknown escape sequence in character literal");
+                return;
+            }
+        } else {
+            value = (unsigned char)source[source_position++];
+        }
+
+        if (source[source_position] != '\'') {
+            error("unterminated character literal");
+        }
+        source_position++;
+
+        token.type = TOK_CHARLIT;
+        token.value = value;
+        snprintf(token.name, MAX_NAME, "'%c'", value ? value : ' ');
         return;
     }
 
@@ -407,8 +565,22 @@ static void next_token(void) {
         memcpy(token.name, source + start, length);
         token.name[length] = '\0';
 
-        if (strcmp(token.name, "int") == 0) {
-            token.type = TOK_INT;
+        if (strcmp(token.name, "i8") == 0) {
+            token.type = TOK_I8;
+        } else if (strcmp(token.name, "i16") == 0) {
+            token.type = TOK_I16;
+        } else if (strcmp(token.name, "i32") == 0) {
+            token.type = TOK_I32;
+        } else if (strcmp(token.name, "i64") == 0) {
+            token.type = TOK_I64;
+        } else if (strcmp(token.name, "f32") == 0) {
+            token.type = TOK_F32;
+        } else if (strcmp(token.name, "f64") == 0) {
+            token.type = TOK_F64;
+        } else if (strcmp(token.name, "str") == 0) {
+            token.type = TOK_STR;
+        } else if (strcmp(token.name, "char") == 0) {
+            token.type = TOK_CHAR;
         } else if (strcmp(token.name, "if") == 0) {
             token.type = TOK_IF;
         } else if (strcmp(token.name, "else") == 0) {
@@ -469,12 +641,21 @@ static void next_token(void) {
 
 static const char *token_type_name(TokenType type) {
     switch (type) {
-    case TOK_INT:    return "int";
+    case TOK_I8:     return "i8";
+    case TOK_I16:    return "i16";
+    case TOK_I32:    return "i32";
+    case TOK_I64:    return "i64";
+    case TOK_F32:    return "f32";
+    case TOK_F64:    return "f64";
+    case TOK_STR:    return "str";
+    case TOK_CHAR:   return "char";
     case TOK_IF:     return "if";
     case TOK_ELSE:   return "else";
     case TOK_RETURN: return "return";
     case TOK_IDENT:  return "identifier";
     case TOK_NUM:    return "number";
+    case TOK_FNUM:   return "floating-point number";
+    case TOK_CHARLIT: return "character literal";
     case TOK_PLUS:   return "+";
     case TOK_MINUS:  return "-";
     case TOK_STAR:   return "*";
@@ -569,9 +750,50 @@ static ASTNode *new_node(NodeType type) {
 static ASTNode *parse_expression(void);
 static ASTNode *parse_statement(void);
 
+/*
+ * Read a type keyword and advance past it. Only the types implemented by
+ * both backends are accepted; the others are reported as future work.
+ */
+static Type parse_type(void) {
+    Type type = TYPE_I32;
+
+    switch (token.type) {
+    case TOK_I32:  type = TYPE_I32; break;
+    case TOK_I16:  type = TYPE_I16; break;
+    case TOK_CHAR: type = TYPE_CHAR; break;
+    case TOK_F64:  type = TYPE_F64; break;
+    case TOK_I8:
+    case TOK_I64:
+    case TOK_F32:
+    case TOK_STR:
+        error("type '%s' is not supported yet", token.name);
+        break;
+    default:
+        error("expected a type but found '%s'", token.name);
+        break;
+    }
+
+    next_token();
+    return type;
+}
+
 static ASTNode *parse_primary(void) {
     /* A number is already a complete expression. */
     if (token.type == TOK_NUM) {
+        ASTNode *node = new_node(NODE_NUMBER);
+        node->number.value = token.value;
+        next_token();
+        return node;
+    }
+
+    if (token.type == TOK_FNUM) {
+        ASTNode *node = new_node(NODE_FNUMBER);
+        node->float_number.value = token.double_value;
+        next_token();
+        return node;
+    }
+
+    if (token.type == TOK_CHARLIT) {
         ASTNode *node = new_node(NODE_NUMBER);
         node->number.value = token.value;
         next_token();
@@ -765,13 +987,15 @@ static ASTNode *parse_statement(void) {
         return node;
     }
 
-    if (token.type == TOK_INT) {
+    if (token.type == TOK_I32 || token.type == TOK_I16 ||
+        token.type == TOK_CHAR || token.type == TOK_F64) {
         ASTNode *node;
-        next_token();
+        Type type = parse_type();
 
         node = new_node(NODE_VAR_DECL);
+        node->var_decl.type = type;
         if (token.type != TOK_IDENT) {
-            error("expected a variable name after 'int'");
+            error("expected a variable name after '%s'", type_name(type));
         }
         strcpy(node->var_decl.name, token.name);
         next_token();
@@ -822,16 +1046,15 @@ static ASTNode *parse_statement(void) {
 /*
  * Functions always look like:
  *
- *     int name(int parameter, int another) { ... }
+ *     i32 name(i32 parameter, f64 another) { ... }
  *
- * The return type is required, but MiniC only has one type: int.
+ * The return type and every parameter type are required.
  */
 static ASTNode *parse_function(void) {
     ASTNode *node;
 
-    expect(TOK_INT);
-
     node = new_node(NODE_FUNCTION);
+    node->function.return_type = parse_type();
     if (token.type != TOK_IDENT) {
         error("expected a function name");
     }
@@ -845,12 +1068,14 @@ static ASTNode *parse_function(void) {
         if (node->function.parameter_count >= MAX_PARAMETERS) {
             error("too many parameters");
         }
-        expect(TOK_INT);
+        node->function.parameter_types[node->function.parameter_count] =
+            parse_type();
         if (token.type != TOK_IDENT) {
             error("expected a parameter name");
         }
-        strcpy(node->function.parameters[node->function.parameter_count++],
+        strcpy(node->function.parameters[node->function.parameter_count],
                token.name);
+        node->function.parameter_count++;
         next_token();
 
         while (token.type == TOK_COMMA) {
@@ -858,13 +1083,15 @@ static ASTNode *parse_function(void) {
             if (node->function.parameter_count >= MAX_PARAMETERS) {
                 error("too many parameters");
             }
-            expect(TOK_INT);
+            node->function.parameter_types[node->function.parameter_count] =
+                parse_type();
             if (token.type != TOK_IDENT) {
                 error("expected a parameter name");
             }
             strcpy(
-                node->function.parameters[node->function.parameter_count++],
+                node->function.parameters[node->function.parameter_count],
                 token.name);
+            node->function.parameter_count++;
             next_token();
         }
     }
@@ -931,33 +1158,113 @@ static const char *platform_symbol(const char *name) {
 
 /*
  * Look up a variable name in the current function's symbol table.
- * Returns its stack offset, or 0 if it was never declared.
+ * Returns the whole entry (its type and stack offset), or NULL.
  */
-static int find_local(const char *name) {
+static Local *find_local(const char *name) {
     int i;
 
     for (i = 0; i < local_count; i++) {
         if (strcmp(locals[i].name, name) == 0) {
-            return locals[i].offset;
+            return &locals[i];
         }
     }
-    return 0;
+    return NULL;
 }
 
 /*
- * Give a local variable the next 4-byte slot on the stack and return its
- * offset. Each int is 4 bytes, so offsets are 4, 8, 12, ...
+ * Give a local variable the next slot on the stack and return its offset.
+ * i32, i16 and char each use a 4-byte slot; f64 uses an 8-byte slot aligned
+ * to 8 bytes. The total frame is aligned to 16 bytes later.
  */
-static int add_local(const char *name) {
+static Local *add_local(const char *name, Type type) {
+    int size = type_size(type);
+
     if (local_count >= MAX_LOCALS) {
         error("too many local variables");
     }
 
-    frame_size += 4;
+    frame_size = (frame_size + size - 1) & ~(size - 1);
+    frame_size += size;
     strcpy(locals[local_count].name, name);
+    locals[local_count].type = type;
     locals[local_count].offset = frame_size;
     local_count++;
-    return frame_size;
+    return &locals[local_count - 1];
+}
+
+/* Find a function declaration so its signature can be used at call sites. */
+static ASTNode *find_function(const char *name) {
+    int i;
+
+    if (!program_root) {
+        return NULL;
+    }
+
+    for (i = 0; i < program_root->program.count; i++) {
+        ASTNode *function = program_root->program.functions[i];
+        if (strcmp(function->function.name, name) == 0) {
+            return function;
+        }
+    }
+    return NULL;
+}
+
+static int is_comparison_op(TokenType op) {
+    return op == TOK_LT || op == TOK_GT || op == TOK_EQ || op == TOK_NEQ;
+}
+
+static Type infer_type(ASTNode *node);
+static Type binary_operand_type(ASTNode *node);
+
+/*
+ * Work out whether an expression produces a floating-point value. There is
+ * no full type checker here; this handles literals, locals, calls and the
+ * arithmetic/comparison combinations the backends need.
+ */
+static Type infer_type(ASTNode *node) {
+    Local *local;
+    ASTNode *function;
+
+    switch (node->type) {
+    case NODE_FNUMBER:
+        return TYPE_F64;
+    case NODE_NUMBER:
+        return TYPE_I32;
+    case NODE_IDENTIFIER:
+        local = find_local(node->identifier.name);
+        return local ? local->type : TYPE_I32;
+    case NODE_CALL:
+        function = find_function(node->call.name);
+        return function ? function->function.return_type : TYPE_I32;
+    case NODE_BINARY:
+        if (is_comparison_op(node->binary.op)) {
+            return TYPE_I32;
+        }
+        return binary_operand_type(node);
+    default:
+        return TYPE_I32;
+    }
+}
+
+/* A binary operation uses doubles when either operand is a double. */
+static Type binary_operand_type(ASTNode *node) {
+    Type left = infer_type(node->binary.left);
+    Type right = infer_type(node->binary.right);
+
+    if (is_float_type(left) || is_float_type(right)) {
+        return TYPE_F64;
+    }
+    return TYPE_I32;
+}
+
+/* The declared type of the n-th argument of a call, or i32 if unknown. */
+static Type call_argument_type(ASTNode *call, int index) {
+    ASTNode *function = find_function(call->call.name);
+
+    if (!function || index >= function->function.parameter_count) {
+        return TYPE_I32;
+    }
+    return function->function.parameter_types[index];
 }
 
 /*
@@ -976,7 +1283,7 @@ static void scan_locals(ASTNode *node) {
     }
 
     if (node->type == NODE_VAR_DECL) {
-        add_local(node->var_decl.name);
+        add_local(node->var_decl.name, node->var_decl.type);
     } else if (node->type == NODE_IF) {
         scan_locals(node->if_statement.then_body);
         scan_locals(node->if_statement.else_body);
@@ -1004,7 +1311,8 @@ static int prepare_frame(ASTNode *function) {
     frame_size = 0;
 
     for (i = 0; i < function->function.parameter_count; i++) {
-        add_local(function->function.parameters[i]);
+        add_local(function->function.parameters[i],
+                  function->function.parameter_types[i]);
     }
 
     scan_locals(function->function.body);
@@ -1015,7 +1323,8 @@ static int prepare_frame(ASTNode *function) {
     frame_size = 0;
 
     for (i = 0; i < function->function.parameter_count; i++) {
-        add_local(function->function.parameters[i]);
+        add_local(function->function.parameters[i],
+                  function->function.parameter_types[i]);
     }
 
     return aligned_size;
@@ -1025,101 +1334,270 @@ static int prepare_frame(ASTNode *function) {
  * x86-64 CODE GENERATOR
  * ================================================================ */
 
-static void generate_x86_expression(ASTNode *node);
+static void generate_x86_expression(ASTNode *node, Type wanted);
 static void generate_x86_statement(ASTNode *node);
 
-/*
- * Generate code that leaves an expression's result in eax.
- *
- * The switch on node->type is the same idea as the parser: look at the
- * node type, then only touch the union member that belongs to it.
- */
-static void generate_x86_expression(ASTNode *node) {
-    switch (node->type) {
-    case NODE_NUMBER:
-        emit("    mov     eax, %d", node->number.value);
-        break;
+/* The return type of the function currently being emitted. */
+static Type current_return_type;
 
-    case NODE_IDENTIFIER: {
-        int offset = find_local(node->identifier.name);
-        if (!offset) {
-            error("undefined variable '%s'", node->identifier.name);
-        }
-        emit("    mov     eax, DWORD PTR [rbp-%d]", offset);
+/* Integer results live in eax; double results live in xmm0. */
+static void emit_x86_convert_result(int result_is_float, Type wanted) {
+    if (result_is_float == is_float_type(wanted)) {
+        return;
+    }
+
+    if (is_float_type(wanted)) {
+        emit("    cvtsi2sd xmm0, eax");
+    } else {
+        emit("    cvttsd2si eax, xmm0");
+    }
+}
+
+/* Load a local into eax (or xmm0 for f64), sign-extending narrow types. */
+static void emit_x86_load_local(Local *local, Type wanted) {
+    switch (local->type) {
+    case TYPE_F64:
+        emit("    movsd   xmm0, QWORD PTR [rbp-%d]", local->offset);
+        break;
+    case TYPE_I16:
+        emit("    movsx   eax, WORD PTR [rbp-%d]", local->offset);
+        break;
+    case TYPE_CHAR:
+        emit("    movsx   eax, BYTE PTR [rbp-%d]", local->offset);
+        break;
+    default:
+        emit("    mov     eax, DWORD PTR [rbp-%d]", local->offset);
         break;
     }
 
-    case NODE_BINARY:
-        /*
-         * Evaluate left, save it on the stack, evaluate right, then bring
-         * left back. The result of the operation ends up in eax.
-         */
-        generate_x86_expression(node->binary.left);
-        emit("    push    rax");
-        generate_x86_expression(node->binary.right);
-        emit("    mov     ecx, eax");
-        emit("    pop     rax");
+    emit_x86_convert_result(local->type == TYPE_F64, wanted);
+}
 
-        switch (node->binary.op) {
-        case TOK_PLUS:
-            emit("    add     eax, ecx");
-            break;
-        case TOK_MINUS:
-            emit("    sub     eax, ecx");
-            break;
-        case TOK_STAR:
-            emit("    imul    eax, ecx");
-            break;
-        case TOK_SLASH:
-            emit("    cdq");
-            emit("    idiv    ecx");
-            break;
-        case TOK_LT:
-            emit("    cmp     eax, ecx");
-            emit("    setl    al");
-            emit("    movzx   eax, al");
-            break;
-        case TOK_GT:
-            emit("    cmp     eax, ecx");
-            emit("    setg    al");
-            emit("    movzx   eax, al");
-            break;
-        case TOK_EQ:
-            emit("    cmp     eax, ecx");
-            emit("    sete    al");
-            emit("    movzx   eax, al");
-            break;
-        case TOK_NEQ:
-            emit("    cmp     eax, ecx");
-            emit("    setne   al");
-            emit("    movzx   eax, al");
-            break;
-        default:
-            error("unknown binary operator");
-        }
+/* Store the low bits of eax/xmm0 according to the variable's type. */
+static void emit_x86_store_local(Local *local) {
+    switch (local->type) {
+    case TYPE_F64:
+        emit("    movsd   QWORD PTR [rbp-%d], xmm0", local->offset);
+        break;
+    case TYPE_I16:
+        emit("    mov     WORD PTR [rbp-%d], ax", local->offset);
+        break;
+    case TYPE_CHAR:
+        emit("    mov     BYTE PTR [rbp-%d], al", local->offset);
+        break;
+    default:
+        emit("    mov     DWORD PTR [rbp-%d], eax", local->offset);
+        break;
+    }
+}
+
+/*
+ * Double comparisons use ucomisd. The parity flag marks unordered (NaN)
+ * results, so equality excludes it and inequality includes it.
+ */
+static void emit_x86_float_compare(TokenType op) {
+    emit("    ucomisd xmm0, xmm1");
+
+    switch (op) {
+    case TOK_LT:
+        emit("    setb    al");
+        emit("    setnp   dl");
+        emit("    and     al, dl");
+        break;
+    case TOK_GT:
+        emit("    seta    al");
+        break;
+    case TOK_EQ:
+        emit("    sete    al");
+        emit("    setnp   dl");
+        emit("    and     al, dl");
+        break;
+    case TOK_NEQ:
+        emit("    setne   al");
+        emit("    setp    dl");
+        emit("    or      al, dl");
+        break;
+    default:
+        error("unknown comparison operator");
+    }
+
+    emit("    movzx   eax, al");
+}
+
+/*
+ * Generate an expression, leaving the result in eax for integer types or
+ * xmm0 for f64. `wanted` lets literals and integer variables adapt to a
+ * floating-point context, e.g. `f64 x = 1 + 2.5;`.
+ */
+static void generate_x86_expression(ASTNode *node, Type wanted) {
+    switch (node->type) {
+    case NODE_NUMBER:
+        emit("    mov     eax, %d", node->number.value);
+        emit_x86_convert_result(0, wanted);
         break;
 
-    case NODE_CALL: {
-        const char *argument_registers[] =
-            {"rdi", "rsi", "rdx", "rcx", "r8", "r9"};
-        int i;
+    case NODE_FNUMBER:
+        emit("    movsd   xmm0, QWORD PTR [rip + %s]",
+             float_label(add_float_literal(node->float_number.value)));
+        emit_x86_convert_result(1, wanted);
+        break;
+
+    case NODE_IDENTIFIER: {
+        Local *local = find_local(node->identifier.name);
+        if (!local) {
+            error("undefined variable '%s'", node->identifier.name);
+        }
+        emit_x86_load_local(local, wanted);
+        break;
+    }
+
+    case NODE_BINARY: {
+        Type operand_type = binary_operand_type(node);
+        int operands_are_float = is_float_type(operand_type);
+        int result_is_float;
 
         /*
-         * System V passes the first six integer arguments in registers.
-         * Push in reverse so popping puts the first argument in rdi, the
-         * second in rsi, and so on.
+         * Evaluate left, save it, evaluate right, then bring left back.
+         * Floating-point values are saved as eight bytes on the stack.
          */
-        for (i = node->call.argument_count - 1; i >= 0; i--) {
-            generate_x86_expression(node->call.arguments[i]);
+        generate_x86_expression(node->binary.left, operand_type);
+        if (operands_are_float) {
+            emit("    sub     rsp, 8");
+            emit("    movsd   QWORD PTR [rsp], xmm0");
+        } else {
             emit("    push    rax");
         }
 
-        for (i = 0; i < node->call.argument_count && i < 6; i++) {
-            emit("    pop     %s", argument_registers[i]);
+        generate_x86_expression(node->binary.right, operand_type);
+        if (operands_are_float) {
+            /* Keep right in xmm1 and restore left into xmm0. */
+            emit("    movsd   xmm1, xmm0");
+            emit("    movsd   xmm0, QWORD PTR [rsp]");
+            emit("    add     rsp, 8");
+        } else {
+            emit("    mov     ecx, eax");
+            emit("    pop     rax");
+        }
+
+        if (is_comparison_op(node->binary.op)) {
+            if (operands_are_float) {
+                emit_x86_float_compare(node->binary.op);
+            } else {
+                switch (node->binary.op) {
+                case TOK_LT:
+                    emit("    cmp     eax, ecx");
+                    emit("    setl    al");
+                    emit("    movzx   eax, al");
+                    break;
+                case TOK_GT:
+                    emit("    cmp     eax, ecx");
+                    emit("    setg    al");
+                    emit("    movzx   eax, al");
+                    break;
+                case TOK_EQ:
+                    emit("    cmp     eax, ecx");
+                    emit("    sete    al");
+                    emit("    movzx   eax, al");
+                    break;
+                case TOK_NEQ:
+                    emit("    cmp     eax, ecx");
+                    emit("    setne   al");
+                    emit("    movzx   eax, al");
+                    break;
+                default:
+                    error("unknown comparison operator");
+                }
+            }
+            result_is_float = 0;
+        } else {
+            switch (node->binary.op) {
+            case TOK_PLUS:
+                if (operands_are_float) {
+                    emit("    addsd   xmm0, xmm1");
+                } else {
+                    emit("    add     eax, ecx");
+                }
+                break;
+            case TOK_MINUS:
+                if (operands_are_float) {
+                    emit("    subsd   xmm0, xmm1");
+                } else {
+                    emit("    sub     eax, ecx");
+                }
+                break;
+            case TOK_STAR:
+                if (operands_are_float) {
+                    emit("    mulsd   xmm0, xmm1");
+                } else {
+                    emit("    imul    eax, ecx");
+                }
+                break;
+            case TOK_SLASH:
+                if (operands_are_float) {
+                    emit("    divsd   xmm0, xmm1");
+                } else {
+                    emit("    cdq");
+                    emit("    idiv    ecx");
+                }
+                break;
+            default:
+                error("unknown binary operator");
+            }
+            result_is_float = operands_are_float;
+        }
+
+        emit_x86_convert_result(result_is_float, wanted);
+        break;
+    }
+
+    case NODE_CALL: {
+        const char *integer_registers[] =
+            {"rdi", "rsi", "rdx", "rcx", "r8", "r9"};
+        ASTNode *function = find_function(node->call.name);
+        Type return_type =
+            function ? function->function.return_type : TYPE_I32;
+        int integer_index = 0;
+        int float_index = 0;
+        int i;
+
+        /*
+         * System V uses separate register sequences for integers (rdi...)
+         * and doubles (xmm0...). Generate in reverse, save each result on
+         * the stack, then load the registers in argument order.
+         */
+        for (i = node->call.argument_count - 1; i >= 0; i--) {
+            Type argument_type =
+                call_argument_type(node, i);
+            generate_x86_expression(node->call.arguments[i], argument_type);
+            if (is_float_type(argument_type)) {
+                emit("    sub     rsp, 8");
+                emit("    movsd   QWORD PTR [rsp], xmm0");
+            } else {
+                emit("    push    rax");
+            }
+        }
+
+        for (i = 0; i < node->call.argument_count; i++) {
+            Type argument_type = call_argument_type(node, i);
+
+            if (is_float_type(argument_type)) {
+                if (float_index < 8) {
+                    emit("    movsd   xmm%d, QWORD PTR [rsp]", float_index++);
+                }
+                emit("    add     rsp, 8");
+            } else {
+                if (integer_index < 6) {
+                    emit("    pop     %s",
+                         integer_registers[integer_index++]);
+                } else {
+                    emit("    add     rsp, 8");
+                }
+            }
         }
 
         emit("    xor     eax, eax");
         emit("    call    %s", platform_symbol(node->call.name));
+        emit_x86_convert_result(is_float_type(return_type), wanted);
         break;
     }
 
@@ -1133,27 +1611,35 @@ static void generate_x86_statement(ASTNode *node) {
 
     switch (node->type) {
     case NODE_RETURN:
-        generate_x86_expression(node->return_statement.expression);
+        generate_x86_expression(node->return_statement.expression,
+                                current_return_type);
+        if (current_return_type == TYPE_I16) {
+            emit("    movsx   eax, ax");
+        } else if (current_return_type == TYPE_CHAR) {
+            emit("    movsx   eax, al");
+        } else if (current_return_type == TYPE_F64) {
+            emit("    cvttsd2si eax, xmm0");
+        }
         emit("    leave");
         emit("    ret");
         break;
 
     case NODE_VAR_DECL: {
-        int offset = add_local(node->var_decl.name);
+        Local *local = add_local(node->var_decl.name, node->var_decl.type);
         if (node->var_decl.initializer) {
-            generate_x86_expression(node->var_decl.initializer);
-            emit("    mov     DWORD PTR [rbp-%d], eax", offset);
+            generate_x86_expression(node->var_decl.initializer, local->type);
+            emit_x86_store_local(local);
         }
         break;
     }
 
     case NODE_ASSIGN: {
-        int offset = find_local(node->assign.name);
-        if (!offset) {
+        Local *local = find_local(node->assign.name);
+        if (!local) {
             error("undefined variable '%s'", node->assign.name);
         }
-        generate_x86_expression(node->assign.expression);
-        emit("    mov     DWORD PTR [rbp-%d], eax", offset);
+        generate_x86_expression(node->assign.expression, local->type);
+        emit_x86_store_local(local);
         break;
     }
 
@@ -1165,7 +1651,7 @@ static void generate_x86_statement(ASTNode *node) {
         int else_label = new_label();
         int end_label = new_label();
 
-        generate_x86_expression(node->if_statement.condition);
+        generate_x86_expression(node->if_statement.condition, TYPE_I32);
         emit("    test    eax, eax");
         emit("    je      .L%d",
              node->if_statement.else_body ? else_label : end_label);
@@ -1190,7 +1676,8 @@ static void generate_x86_statement(ASTNode *node) {
     }
 
     case NODE_EXPRESSION_STATEMENT:
-        generate_x86_expression(node->expression_statement.expression);
+        generate_x86_expression(node->expression_statement.expression,
+                                TYPE_I32);
         break;
 
     case NODE_BLOCK:
@@ -1207,14 +1694,23 @@ static void generate_x86_statement(ASTNode *node) {
 /*
  * Emit a complete function: label, prologue, body, and epilogue.
  *
- * The standard x86-64 prologue saves rbp and makes rbp the base pointer.
- * Locals are then addressed as [rbp-4], [rbp-8], and so on.
+ * Integer parameters use rdi/rsi/... (or their 16/8-bit forms for i16 and
+ * char); double parameters use xmm0... . Narrow locals still get a 4-byte
+ * stack slot, while f64 locals get an 8-byte slot.
  */
 static void generate_x86_function(ASTNode *function) {
-    const char *parameter_registers[] =
+    const char *integer_32[] =
         {"edi", "esi", "edx", "ecx", "r8d", "r9d"};
+    const char *integer_16[] =
+        {"di", "si", "dx", "cx", "r8w", "r9w"};
+    const char *integer_8[] =
+        {"dil", "sil", "dl", "cl", "r8b", "r9b"};
     int total_frame = prepare_frame(function);
+    int integer_index = 0;
+    int float_index = 0;
     int i;
+
+    current_return_type = function->function.return_type;
 
     emit("");
     emit("    .globl  %s", platform_symbol(function->function.name));
@@ -1230,9 +1726,31 @@ static void generate_x86_function(ASTNode *function) {
         emit("    sub     rsp, %d", total_frame);
     }
 
-    for (i = 0; i < function->function.parameter_count && i < 6; i++) {
-        emit("    mov     DWORD PTR [rbp-%d], %s",
-             locals[i].offset, parameter_registers[i]);
+    for (i = 0; i < function->function.parameter_count; i++) {
+        Type type = function->function.parameter_types[i];
+
+        if (is_float_type(type)) {
+            if (float_index < 8) {
+                emit("    movsd   QWORD PTR [rbp-%d], xmm%d",
+                     locals[i].offset, float_index++);
+            }
+        } else if (integer_index < 6) {
+            switch (type) {
+            case TYPE_I16:
+                emit("    mov     WORD PTR [rbp-%d], %s",
+                     locals[i].offset, integer_16[integer_index]);
+                break;
+            case TYPE_CHAR:
+                emit("    mov     BYTE PTR [rbp-%d], %s",
+                     locals[i].offset, integer_8[integer_index]);
+                break;
+            default:
+                emit("    mov     DWORD PTR [rbp-%d], %s",
+                     locals[i].offset, integer_32[integer_index]);
+                break;
+            }
+            integer_index++;
+        }
     }
 
     for (i = 0; i < function->function.body->block.count; i++) {
@@ -1241,6 +1759,9 @@ static void generate_x86_function(ASTNode *function) {
 
     /* Functions without a return statement return 0. */
     emit("    xor     eax, eax");
+    if (is_float_type(current_return_type)) {
+        emit("    pxor    xmm0, xmm0");
+    }
     emit("    leave");
     emit("    ret");
 }
@@ -1248,11 +1769,22 @@ static void generate_x86_function(ASTNode *function) {
 static void generate_x86_program(ASTNode *program) {
     int i;
 
+    float_literal_count = 0;
     emit("    .intel_syntax noprefix");
     emit("    .text");
 
     for (i = 0; i < program->program.count; i++) {
         generate_x86_function(program->program.functions[i]);
+    }
+
+    if (float_literal_count > 0) {
+        emit("");
+        emit("    .section .rodata");
+        emit("    .align 8");
+        for (i = 0; i < float_literal_count; i++) {
+            emit("%s:", float_label(i));
+            emit("    .double %.17g", float_literals[i]);
+        }
     }
 
     if (!target_is_macos) {
@@ -1265,15 +1797,98 @@ static void generate_x86_program(ASTNode *program) {
  * ARM64 CODE GENERATOR (AAPCS64)
  * ================================================================ */
 
-static void generate_arm_expression(ASTNode *node);
+static void generate_arm_expression(ASTNode *node, Type wanted);
 static void generate_arm_statement(ASTNode *node);
 
+/* Integer results live in w0; double results live in d0. */
+static void emit_arm_convert_result(int result_is_float, Type wanted) {
+    if (result_is_float == is_float_type(wanted)) {
+        return;
+    }
+
+    if (is_float_type(wanted)) {
+        emit("    scvtf   d0, w0");
+    } else {
+        emit("    fcvtzs  w0, d0");
+    }
+}
+
+/* Load a local into w0 (or d0 for f64), sign-extending narrow types. */
+static void emit_arm_load_local(Local *local, Type wanted) {
+    switch (local->type) {
+    case TYPE_F64:
+        emit("    ldr     d0, [x29, #-%d]", local->offset);
+        break;
+    case TYPE_I16:
+        emit("    ldrsh   w0, [x29, #-%d]", local->offset);
+        break;
+    case TYPE_CHAR:
+        emit("    ldrsb   w0, [x29, #-%d]", local->offset);
+        break;
+    default:
+        emit("    ldr     w0, [x29, #-%d]", local->offset);
+        break;
+    }
+
+    emit_arm_convert_result(local->type == TYPE_F64, wanted);
+}
+
+/* Store the low bits of w0/d0 according to the variable's type. */
+static void emit_arm_store_local(Local *local) {
+    switch (local->type) {
+    case TYPE_F64:
+        emit("    str     d0, [x29, #-%d]", local->offset);
+        break;
+    case TYPE_I16:
+        emit("    strh    w0, [x29, #-%d]", local->offset);
+        break;
+    case TYPE_CHAR:
+        emit("    strb    w0, [x29, #-%d]", local->offset);
+        break;
+    default:
+        emit("    str     w0, [x29, #-%d]", local->offset);
+        break;
+    }
+}
+
 /*
- * ARM64 version of the expression generator. The result is left in w0.
- * The tree walk is identical to the x86-64 version; only the emitted
- * instructions differ.
+ * ARM64 double comparisons. Two extra comparisons detect NaN operands so
+ * that `x == x` is false and `x != x` is true, matching the x86 backend.
  */
-static void generate_arm_expression(ASTNode *node) {
+static void emit_arm_float_compare(TokenType op) {
+    emit("    fcmp    d0, d0");
+    emit("    cset    w2, eq");
+    emit("    fcmp    d1, d1");
+    emit("    cset    w3, eq");
+    emit("    and     w2, w2, w3");     /* 1 when neither operand is NaN */
+    emit("    fcmp    d0, d1");
+
+    switch (op) {
+    case TOK_LT:
+        emit("    cset    w0, mi");
+        break;
+    case TOK_GT:
+        emit("    cset    w0, gt");
+        break;
+    case TOK_EQ:
+        emit("    cset    w0, eq");
+        emit("    and     w0, w0, w2");
+        break;
+    case TOK_NEQ:
+        emit("    cset    w0, ne");
+        emit("    eor     w3, w2, #1");
+        emit("    orr     w0, w0, w3");
+        break;
+    default:
+        error("unknown comparison operator");
+    }
+}
+
+/*
+ * ARM64 version of the expression generator. Integer results are left in
+ * w0, double results in d0. The tree walk mirrors the x86-64 backend.
+ */
+static void generate_arm_expression(ASTNode *node, Type wanted) {
     switch (node->type) {
     case NODE_NUMBER:
         if (node->number.value >= 0 && node->number.value <= 65535) {
@@ -1285,79 +1900,128 @@ static void generate_arm_expression(ASTNode *node) {
                      (node->number.value >> 16) & 0xFFFF);
             }
         }
+        emit_arm_convert_result(0, wanted);
+        break;
+
+    case NODE_FNUMBER:
+        emit("    ldr     d0, %s",
+             float_label(add_float_literal(node->float_number.value)));
+        emit_arm_convert_result(1, wanted);
         break;
 
     case NODE_IDENTIFIER: {
-        int offset = find_local(node->identifier.name);
-        if (!offset) {
+        Local *local = find_local(node->identifier.name);
+        if (!local) {
             error("undefined variable '%s'", node->identifier.name);
         }
-        emit("    ldr     w0, [x29, #-%d]", offset);
+        emit_arm_load_local(local, wanted);
         break;
     }
 
-    case NODE_BINARY:
-        /*
-         * Evaluate left and push it, evaluate right into w0, then move
-         * right to w1 and pop left back into w0.
-         */
-        generate_arm_expression(node->binary.left);
-        emit("    str     w0, [sp, #-16]!");
-        generate_arm_expression(node->binary.right);
-        emit("    mov     w1, w0");
-        emit("    ldr     w0, [sp], #16");
+    case NODE_BINARY: {
+        Type operand_type = binary_operand_type(node);
+        int operands_are_float = is_float_type(operand_type);
+        int result_is_float;
 
-        switch (node->binary.op) {
-        case TOK_PLUS:
-            emit("    add     w0, w0, w1");
-            break;
-        case TOK_MINUS:
-            emit("    sub     w0, w0, w1");
-            break;
-        case TOK_STAR:
-            emit("    mul     w0, w0, w1");
-            break;
-        case TOK_SLASH:
-            emit("    sdiv    w0, w0, w1");
-            break;
-        case TOK_LT:
-            emit("    cmp     w0, w1");
-            emit("    cset    w0, lt");
-            break;
-        case TOK_GT:
-            emit("    cmp     w0, w1");
-            emit("    cset    w0, gt");
-            break;
-        case TOK_EQ:
-            emit("    cmp     w0, w1");
-            emit("    cset    w0, eq");
-            break;
-        case TOK_NEQ:
-            emit("    cmp     w0, w1");
-            emit("    cset    w0, ne");
-            break;
-        default:
-            error("unknown binary operator");
-        }
-        break;
-
-    case NODE_CALL: {
-        /*
-         * AAPCS64 passes the first eight integer arguments in w0-w7.
-         * Push in reverse, then load them back in argument order.
-         */
-        int i;
-
-        for (i = node->call.argument_count - 1; i >= 0; i--) {
-            generate_arm_expression(node->call.arguments[i]);
+        generate_arm_expression(node->binary.left, operand_type);
+        if (operands_are_float) {
+            emit("    str     d0, [sp, #-16]!");
+        } else {
             emit("    str     w0, [sp, #-16]!");
         }
 
-        for (i = 0; i < node->call.argument_count && i < 8; i++) {
-            emit("    ldr     w%d, [sp], #16", i);
+        generate_arm_expression(node->binary.right, operand_type);
+        if (operands_are_float) {
+            emit("    fmov    d1, d0");
+            emit("    ldr     d0, [sp], #16");
+        } else {
+            emit("    mov     w1, w0");
+            emit("    ldr     w0, [sp], #16");
+        }
+
+        if (is_comparison_op(node->binary.op)) {
+            if (operands_are_float) {
+                emit_arm_float_compare(node->binary.op);
+            } else {
+                emit("    cmp     w0, w1");
+                switch (node->binary.op) {
+                case TOK_LT: emit("    cset    w0, lt"); break;
+                case TOK_GT: emit("    cset    w0, gt"); break;
+                case TOK_EQ: emit("    cset    w0, eq"); break;
+                case TOK_NEQ: emit("    cset    w0, ne"); break;
+                default: error("unknown comparison operator");
+                }
+            }
+            result_is_float = 0;
+        } else {
+            switch (node->binary.op) {
+            case TOK_PLUS:
+                emit(operands_are_float ? "    fadd    d0, d0, d1"
+                                        : "    add     w0, w0, w1");
+                break;
+            case TOK_MINUS:
+                emit(operands_are_float ? "    fsub    d0, d0, d1"
+                                        : "    sub     w0, w0, w1");
+                break;
+            case TOK_STAR:
+                emit(operands_are_float ? "    fmul    d0, d0, d1"
+                                        : "    mul     w0, w0, w1");
+                break;
+            case TOK_SLASH:
+                emit(operands_are_float ? "    fdiv    d0, d0, d1"
+                                        : "    sdiv    w0, w0, w1");
+                break;
+            default:
+                error("unknown binary operator");
+            }
+            result_is_float = operands_are_float;
+        }
+
+        emit_arm_convert_result(result_is_float, wanted);
+        break;
+    }
+
+    case NODE_CALL: {
+        /*
+         * AAPCS64 uses separate register sequences for integers (w0-w7)
+         * and doubles (d0-d7). Save results on the stack in reverse order,
+         * then load them back in argument order.
+         */
+        ASTNode *function = find_function(node->call.name);
+        Type return_type =
+            function ? function->function.return_type : TYPE_I32;
+        int integer_index = 0;
+        int float_index = 0;
+        int i;
+
+        for (i = node->call.argument_count - 1; i >= 0; i--) {
+            Type argument_type = call_argument_type(node, i);
+            generate_arm_expression(node->call.arguments[i], argument_type);
+            emit(is_float_type(argument_type)
+                     ? "    str     d0, [sp, #-16]!"
+                     : "    str     w0, [sp, #-16]!");
+        }
+
+        for (i = 0; i < node->call.argument_count; i++) {
+            Type argument_type = call_argument_type(node, i);
+
+            if (is_float_type(argument_type)) {
+                if (float_index < 8) {
+                    emit("    ldr     d%d, [sp], #16", float_index++);
+                } else {
+                    emit("    add     sp, sp, #16");
+                }
+            } else {
+                if (integer_index < 8) {
+                    emit("    ldr     w%d, [sp], #16", integer_index++);
+                } else {
+                    emit("    add     sp, sp, #16");
+                }
+            }
         }
 
         emit("    bl      %s", platform_symbol(node->call.name));
+        emit_arm_convert_result(is_float_type(return_type), wanted);
         break;
     }
 
@@ -1371,28 +2035,36 @@ static void generate_arm_statement(ASTNode *node) {
 
     switch (node->type) {
     case NODE_RETURN:
-        generate_arm_expression(node->return_statement.expression);
+        generate_arm_expression(node->return_statement.expression,
+                                current_return_type);
+        if (current_return_type == TYPE_I16) {
+            emit("    sxth    w0, w0");
+        } else if (current_return_type == TYPE_CHAR) {
+            emit("    sxtb    w0, w0");
+        } else if (current_return_type == TYPE_F64) {
+            emit("    fcvtzs  w0, d0");
+        }
         emit("    mov     sp, x29");
         emit("    ldp     x29, x30, [sp], #16");
         emit("    ret");
         break;
 
     case NODE_VAR_DECL: {
-        int offset = add_local(node->var_decl.name);
+        Local *local = add_local(node->var_decl.name, node->var_decl.type);
         if (node->var_decl.initializer) {
-            generate_arm_expression(node->var_decl.initializer);
-            emit("    str     w0, [x29, #-%d]", offset);
+            generate_arm_expression(node->var_decl.initializer, local->type);
+            emit_arm_store_local(local);
         }
         break;
     }
 
     case NODE_ASSIGN: {
-        int offset = find_local(node->assign.name);
-        if (!offset) {
+        Local *local = find_local(node->assign.name);
+        if (!local) {
             error("undefined variable '%s'", node->assign.name);
         }
-        generate_arm_expression(node->assign.expression);
-        emit("    str     w0, [x29, #-%d]", offset);
+        generate_arm_expression(node->assign.expression, local->type);
+        emit_arm_store_local(local);
         break;
     }
 
@@ -1400,7 +2072,7 @@ static void generate_arm_statement(ASTNode *node) {
         int else_label = new_label();
         int end_label = new_label();
 
-        generate_arm_expression(node->if_statement.condition);
+        generate_arm_expression(node->if_statement.condition, TYPE_I32);
         emit("    cmp     w0, #0");
         emit("    b.eq    .L%d",
              node->if_statement.else_body ? else_label : end_label);
@@ -1425,7 +2097,8 @@ static void generate_arm_statement(ASTNode *node) {
     }
 
     case NODE_EXPRESSION_STATEMENT:
-        generate_arm_expression(node->expression_statement.expression);
+        generate_arm_expression(node->expression_statement.expression,
+                                TYPE_I32);
         break;
 
     case NODE_BLOCK:
@@ -1445,7 +2118,11 @@ static void generate_arm_statement(ASTNode *node) {
  */
 static void generate_arm_function(ASTNode *function) {
     int total_frame = prepare_frame(function);
+    int integer_index = 0;
+    int float_index = 0;
     int i;
+
+    current_return_type = function->function.return_type;
 
     emit("");
     emit("    .globl  %s", platform_symbol(function->function.name));
@@ -1457,8 +2134,31 @@ static void generate_arm_function(ASTNode *function) {
         emit("    sub     sp, sp, #%d", total_frame);
     }
 
-    for (i = 0; i < function->function.parameter_count && i < 8; i++) {
-        emit("    str     w%d, [x29, #-%d]", i, locals[i].offset);
+    for (i = 0; i < function->function.parameter_count; i++) {
+        Type type = function->function.parameter_types[i];
+
+        if (is_float_type(type)) {
+            if (float_index < 8) {
+                emit("    str     d%d, [x29, #-%d]",
+                     float_index++, locals[i].offset);
+            }
+        } else if (integer_index < 8) {
+            switch (type) {
+            case TYPE_I16:
+                emit("    strh    w%d, [x29, #-%d]",
+                     integer_index, locals[i].offset);
+                break;
+            case TYPE_CHAR:
+                emit("    strb    w%d, [x29, #-%d]",
+                     integer_index, locals[i].offset);
+                break;
+            default:
+                emit("    str     w%d, [x29, #-%d]",
+                     integer_index, locals[i].offset);
+                break;
+            }
+            integer_index++;
+        }
     }
 
     for (i = 0; i < function->function.body->block.count; i++) {
@@ -1467,6 +2167,9 @@ static void generate_arm_function(ASTNode *function) {
 
     /* Functions without a return statement return 0. */
     emit("    mov     w0, #0");
+    if (is_float_type(current_return_type)) {
+        emit("    fmov    d0, xzr");
+    }
     emit("    mov     sp, x29");
     emit("    ldp     x29, x30, [sp], #16");
     emit("    ret");
@@ -1475,10 +2178,20 @@ static void generate_arm_function(ASTNode *function) {
 static void generate_arm_program(ASTNode *program) {
     int i;
 
+    float_literal_count = 0;
     emit("    .text");
 
     for (i = 0; i < program->program.count; i++) {
         generate_arm_function(program->program.functions[i]);
+    }
+
+    if (float_literal_count > 0) {
+        emit("");
+        emit("    .align  3");
+        for (i = 0; i < float_literal_count; i++) {
+            emit("%s:", float_label(i));
+            emit("    .double %.17g", float_literals[i]);
+        }
     }
 
     if (!target_is_macos) {
@@ -1581,6 +2294,7 @@ int main(int argc, char **argv) {
 
     next_token();               /* load the first token */
     program = parse_program();
+    program_root = program;     /* calls need to know function signatures */
 
     if (target == TARGET_X86_64) {
         generate_x86_program(program);
