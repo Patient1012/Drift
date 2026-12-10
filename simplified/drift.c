@@ -1,7 +1,7 @@
 /*
- * minicc - a tiny compiler for MiniC.
+ * drift - a tiny compiler for the Drift Programming Language.
  *
- * MiniC is a small subset of C. This compiler turns MiniC into x86-64 or
+ * This compiler turns Drift into x86-64 or
  * ARM64 assembly, which can then be assembled and linked with the system
  * toolchain.
  *
@@ -15,7 +15,7 @@
  *   - functions, parameters, calls and recursion
  *
  * Usage:
- *   minicc [-arch x86_64|arm64] [-macos] program.mc
+ *    drift [-arch x86_64|arm64] [-macos] program.mc
  *
  * The assembly is written to standard output.
  */
@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 
 /* ================================================================
  * LIMITS
@@ -44,15 +45,17 @@
 
 typedef enum {
     /* types */
-
+    // integer types
     TOK_I8,
     TOK_I16,
     TOK_I32,
     TOK_I64,
 
+    // floating point types
     TOK_F32,
     TOK_F64,
 
+    // other types
     TOK_STR,
     TOK_CHAR,
 
@@ -60,6 +63,9 @@ typedef enum {
     TOK_IF,
     TOK_ELSE,
     TOK_RETURN,
+    TOK_BOOL,
+    TOK_TRUE,
+    TOK_FALSE,
 
     /* literals */
     TOK_IDENT,  // name of the type "identifier"
@@ -112,16 +118,18 @@ typedef struct {
 } Token;
 
 /*
- * The types MiniC can store and pass around.
+ * The types  drift can store and pass around.
  *
  * i16 and char are signed: they are sign-extended when loaded and truncated
  * when stored, while arithmetic is performed at 32 bits. f64 uses 8-byte
  * slots and IEEE double-precision operations.
  */
 typedef enum {
-    TYPE_I32,
+    TYPE_I8,
     TYPE_I16,
+    TYPE_I32,
     TYPE_CHAR,
+    TYPE_BOOL,
     TYPE_F64
 } Type;
 
@@ -135,9 +143,11 @@ static int type_size(Type type) {
 
 static const char *type_name(Type type) {
     switch (type) {
+    case TYPE_I8:   return "i8";
     case TYPE_I32:  return "i32";
     case TYPE_I16:  return "i16";
     case TYPE_CHAR: return "char";
+    case TYPE_BOOL: return "bool";
     case TYPE_F64:  return "f64";
     }
     return "unknown type";
@@ -481,12 +491,12 @@ static void next_token(void) {
      * Numeric literal. A '.' or an exponent makes it a floating-point
      * literal; otherwise it is built digit by digit as an integer.
      */
-    if (isdigit((unsigned char)source[source_position]) ||
+    if (isdigit((int8_t)source[source_position]) ||
         (source[source_position] == '.' &&
-         isdigit((unsigned char)source[source_position + 1]))) {
+         isdigit((int8_t)source[source_position + 1]))) {
         int end = source_position;
 
-        while (isdigit((unsigned char)source[end])) {
+        while (isdigit((int8_t)source[end])) {
             end++;
         }
 
@@ -501,7 +511,7 @@ static void next_token(void) {
 
         token.type = TOK_NUM;
         token.value = 0;
-        while (isdigit((unsigned char)source[source_position])) {
+        while (isdigit((int8_t)source[source_position])) {
             /* '7' - '0' is the integer 7. */
             token.value = token.value * 10 + (source[source_position] - '0');
             source_position++;
@@ -530,7 +540,7 @@ static void next_token(void) {
                 return;
             }
         } else {
-            value = (unsigned char)source[source_position++];
+            value = (int8_t)source[source_position++];
         }
 
         if (source[source_position] != '\'') {
@@ -548,12 +558,12 @@ static void next_token(void) {
      * Identifier or keyword. Read the whole word first, then decide
      * whether it is a reserved word or an ordinary name.
      */
-    if (isalpha((unsigned char)source[source_position]) ||
+    if (isalpha((int8_t)source[source_position]) ||
         source[source_position] == '_') {
         int start = source_position;
         int length;
 
-        while (isalnum((unsigned char)source[source_position]) ||
+        while (isalnum((int8_t)source[source_position]) ||
                source[source_position] == '_') {
             source_position++;
         }
@@ -587,6 +597,12 @@ static void next_token(void) {
             token.type = TOK_ELSE;
         } else if (strcmp(token.name, "return") == 0) {
             token.type = TOK_RETURN;
+        } else if (strcmp(token.name, "bool") == 0) {
+            token.type = TOK_BOOL;
+        } else if (strcmp(token.name, "true") == 0) {
+            token.type = TOK_TRUE;
+        } else if (strcmp(token.name, "false") == 0) {
+            token.type = TOK_FALSE;
         } else {
             token.type = TOK_IDENT;
         }
@@ -649,6 +665,9 @@ static const char *token_type_name(TokenType type) {
     case TOK_F64:    return "f64";
     case TOK_STR:    return "str";
     case TOK_CHAR:   return "char";
+    case TOK_BOOL:   return "bool";
+    case TOK_TRUE:   return "true";
+    case TOK_FALSE:  return "false";
     case TOK_IF:     return "if";
     case TOK_ELSE:   return "else";
     case TOK_RETURN: return "return";
@@ -758,11 +777,12 @@ static Type parse_type(void) {
     Type type = TYPE_I32;
 
     switch (token.type) {
+    case TOK_I8:   type = TYPE_I8; break;
     case TOK_I32:  type = TYPE_I32; break;
     case TOK_I16:  type = TYPE_I16; break;
     case TOK_CHAR: type = TYPE_CHAR; break;
+    case TOK_BOOL: type = TYPE_BOOL; break;
     case TOK_F64:  type = TYPE_F64; break;
-    case TOK_I8:
     case TOK_I64:
     case TOK_F32:
     case TOK_STR:
@@ -796,6 +816,20 @@ static ASTNode *parse_primary(void) {
     if (token.type == TOK_CHARLIT) {
         ASTNode *node = new_node(NODE_NUMBER);
         node->number.value = token.value;
+        next_token();
+        return node;
+    }
+
+    if (token.type == TOK_TRUE) {
+        ASTNode *node = new_node(NODE_NUMBER);
+        node->number.value = 1;
+        next_token();
+        return node;
+    }
+
+    if (token.type == TOK_FALSE) {
+        ASTNode *node = new_node(NODE_NUMBER);
+        node->number.value = 0;
         next_token();
         return node;
     }
@@ -987,8 +1021,8 @@ static ASTNode *parse_statement(void) {
         return node;
     }
 
-    if (token.type == TOK_I32 || token.type == TOK_I16 ||
-        token.type == TOK_CHAR || token.type == TOK_F64) {
+    if (token.type == TOK_I32 || token.type == TOK_I16 || token.type == TOK_I8 ||
+        token.type == TOK_CHAR || token.type == TOK_F64 || token.type == TOK_BOOL) {
         ASTNode *node;
         Type type = parse_type();
 
@@ -1379,6 +1413,9 @@ static void emit_x86_store_local(Local *local) {
     case TYPE_F64:
         emit("    movsd   QWORD PTR [rbp-%d], xmm0", local->offset);
         break;
+    case TYPE_I8:
+         emit("   mov     BYTE PTR  [rbp-%d], al", local->offset);
+         break;
     case TYPE_I16:
         emit("    mov     WORD PTR [rbp-%d], ax", local->offset);
         break;
@@ -1822,6 +1859,9 @@ static void emit_arm_load_local(Local *local, Type wanted) {
     case TYPE_I16:
         emit("    ldrsh   w0, [x29, #-%d]", local->offset);
         break;
+    case TYPE_I8:
+         emit("    ldrsh  w0  [z29, #-%d]", local->offset);
+         break;
     case TYPE_CHAR:
         emit("    ldrsb   w0, [x29, #-%d]", local->offset);
         break;
@@ -2228,14 +2268,14 @@ static char *read_file(const char *path) {
     fseek(file, 0, SEEK_SET);
 
     if (length < 0) {
-        fprintf(stderr, "minicc: could not read '%s'\n", path);
+        fprintf(stderr, "drift: could not read '%s'\n", path);
         fclose(file);
         exit(1);
     }
 
     buffer = allocate((size_t)length + 1);
     if (fread(buffer, 1, (size_t)length, file) != (size_t)length) {
-        fprintf(stderr, "minicc: could not read '%s'\n", path);
+        fprintf(stderr, "drift: could not read '%s'\n", path);
         fclose(file);
         exit(1);
     }
@@ -2247,7 +2287,7 @@ static char *read_file(const char *path) {
 
 static void print_usage(void) {
     fprintf(stderr,
-            "Usage: minicc [-arch x86_64|arm64] [-macos] input.mc\n");
+            "Usage:  drift [-arch x86_64|arm64] [-macos] input.mc\n");
 }
 
 int main(int argc, char **argv) {
@@ -2265,7 +2305,7 @@ int main(int argc, char **argv) {
             } else if (strcmp(argv[i], "arm64") == 0) {
                 target = TARGET_ARM64;
             } else {
-                fprintf(stderr, "minicc: unknown architecture '%s'\n",
+                fprintf(stderr, "drift: unknown architecture '%s'\n",
                         argv[i]);
                 return 1;
             }

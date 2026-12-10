@@ -5,6 +5,6 @@ minicc: minicc.c
 	$(CC) $(CFLAGS) -o $@ $<
 
 clean:
-	rm -f minicc
+	rm -f drift
 
 .PHONY: clean
