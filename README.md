@@ -1,9 +1,5 @@
-# Drift-LLVM
+# Drif
 
-Drift-LLVM is a native compiler for the Drift language. It reuses the existing
-`Drift-Interpreter` lexer, parser, and AST, performs a compiler-specific semantic pass,
-emits textual LLVM IR, and uses the host LLVM/clang toolchain to verify the module, produce an
-object file, and link a native executable.
 
 This is a proof of concept, not a complete implementation of the Drift specification. The first
 end-to-end target is:
@@ -26,7 +22,6 @@ Implemented:
 - Native compilation for a documented subset of Drift.
 - Reuse of the Drift-Interpreter frontend through a project reference.
 - Compiler-specific semantic analysis with source-located diagnostics.
-- Textual LLVM IR generation, verification, object emission, and native linking.
 - A CLI with `build` and `run` commands.
 - Unit, semantic, code-generation, CLI, native-executable, and interpreter-comparison tests.
 
@@ -47,15 +42,12 @@ details.
 
 ## Requirements
 
-- .NET SDK 10.0 or newer.
-- LLVM/clang available on the current machine.
-- clang must support textual LLVM IR with opaque pointers (LLVM 15 or newer).
 - The `Drift-Interpreter` repository must be a sibling directory of this repository:
 
   ```text
   Projects/
   ├── Drift-Interpreter/
-  └── Drift-LLVM/
+  └── Drift/
   ```
 
   The project reference is:
@@ -64,11 +56,6 @@ details.
   <ProjectReference Include="..\Drift-Interpreter\src\DriftInterpreter.csproj" />
   ```
 
-clang is found in this order:
-
-1. `--clang <path>`
-2. The `DRIFT_CLANG` environment variable
-3. `clang` on `PATH`
 
 The compiler does not contain hardcoded platform or toolchain paths.
 
