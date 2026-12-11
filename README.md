@@ -88,4 +88,4 @@ Runs the end-to-end Python suite (38 tests) against the real `drift` binary.
 
 ## License
 
-MIT — see `LICENSE`.
+GNU GPL-3.0 — see `LICENSE`.
