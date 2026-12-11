@@ -131,9 +131,12 @@ class DriftTests(unittest.TestCase):
     # ------------------------------------------------------------------
 
     def test_compile_legacy_stdout(self):
+        # Legacy compile defaults to the host platform; on macOS (arm64) that
+        # produces ARM assembly. Force x86_64/linux to match the expected
+        # .intel_syntax noprefix output.
         source = self.directory / "main.drf"
         write(source, program_exit(42))
-        result = tool("compile", source)
+        result = tool("compile", source, "--target-arch", "x86_64", "--target-os", "linux")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(".intel_syntax noprefix", result.stdout)
         self.assertIn("main:", result.stdout)
