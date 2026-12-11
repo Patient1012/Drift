@@ -1,0 +1,469 @@
+#!/usr/bin/env python3
+"""End-to-end tests for the Drift compiler and toolchain.
+
+The tests drive the real CLI. Platform-specific tools are exercised when they
+are available; mock assembler/linker wrappers verify command invocation and
+error propagation without replacing the real toolchain.
+"""
+
+import argparse
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SIMPLIFIED = ROOT / "simplified"
+BINARY = None
+IS_WINDOWS = os.name == "nt"
+
+
+def tool(*arguments, cwd=None, env=None, timeout=60):
+    command = [str(BINARY)] + [str(argument) for argument in arguments]
+    run_env = os.environ.copy()
+    if env:
+        run_env.update(env)
+    return subprocess.run(
+        command,
+        cwd=str(cwd) if cwd else None,
+        env=run_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def write(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def program_exit(code):
+    return "i32 main() {\n    return %d;\n}\n" % code
+
+
+def program_with_float():
+    return (
+        "i32 main() {\n"
+        "    f64 value = 1.5;\n"
+        "    if (value > 1.0) {\n"
+        "        return 3;\n"
+        "    }\n"
+        "    return 4;\n"
+        "}\n"
+    )
+
+
+def executable_name(directory, stem):
+    suffix = ".exe" if IS_WINDOWS else ""
+    return Path(directory) / (stem + suffix)
+
+
+class DriftTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if BINARY is None or not Path(BINARY).exists():
+            raise unittest.SkipTest("drift binary not found: %s" % BINARY)
+
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp(prefix="drift-tests-"))
+
+    def tearDown(self):
+        shutil.rmtree(self.directory, ignore_errors=True)
+
+    # ------------------------------------------------------------------
+    # CLI basics
+    # ------------------------------------------------------------------
+
+    def test_version(self):
+        result = tool("--version")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("drift", result.stdout.lower())
+        self.assertRegex(result.stdout, r"\d+\.\d+\.\d+")
+
+    def test_help_lists_commands(self):
+        result = tool("--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for command in ("build", "compile", "run", "emit-asm", "clean", "doctor"):
+            self.assertIn(command, result.stdout)
+
+    def test_unknown_option_fails(self):
+        result = tool("build", "missing.drf", "--not-an-option")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unknown option", result.stderr)
+
+    def test_missing_input_fails(self):
+        result = tool("build")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("requires a source file", result.stderr)
+
+    # ------------------------------------------------------------------
+    # Assembly generation
+    # ------------------------------------------------------------------
+
+    def test_compile_legacy_stdout(self):
+        source = self.directory / "main.drf"
+        write(source, program_exit(42))
+        result = tool("compile", source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(".intel_syntax noprefix", result.stdout)
+        self.assertIn("main:", result.stdout)
+        self.assertIn(".globl", result.stdout)
+
+    def test_emit_asm_writes_build_directory(self):
+        source = self.directory / "main.drf"
+        write(source, program_exit(42))
+        result = tool("emit-asm", source, "-b", self.directory / "out")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        assembly = self.directory / "out" / "main.s"
+        self.assertTrue(assembly.exists())
+        self.assertIn("Wrote", result.stdout)
+
+    def test_target_specific_assembly(self):
+        source = self.directory / "float.drf"
+        write(source, program_with_float())
+
+        cases = {
+            ("linux", "x86_64"): ["main:", ".note.GNU-stack", ".rodata", ".type"],
+            ("macos", "x86_64"): ["_main:", "__TEXT,__const"],
+            ("windows", "x86_64"): ["main:", ".rdata"],
+            ("macos", "arm64"): ["_main:"],
+            ("windows", "arm64"): ["main:"],
+            ("linux", "arm64"): ["main:", ".note.GNU-stack"],
+        }
+        for (target_os, target_arch), expected in cases.items():
+            output = self.directory / ("%s-%s.s" % (target_os, target_arch))
+            result = tool(
+                "emit-asm",
+                source,
+                "-o",
+                output,
+                "--target-os",
+                target_os,
+                "--target-arch",
+                target_arch,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            text = output.read_text(encoding="utf-8")
+            for fragment in expected:
+                self.assertIn(fragment, text,
+                              "%s/%s missing %s" % (target_os, target_arch, fragment))
+            if target_os != "linux":
+                self.assertNotIn(".note.GNU-stack", text)
+                self.assertNotIn(".type ", text)
+
+    def test_cross_assembly_with_clang(self):
+        if sys.platform.startswith("linux") is False:
+            self.skipTest("cross-assembly check runs on the Linux CI job")
+        clang = shutil.which("clang")
+        if not clang:
+            self.skipTest("clang is not installed")
+        source = self.directory / "float.drf"
+        write(source, program_with_float())
+
+        targets = {
+            ("linux", "x86_64"): "x86_64-linux-gnu",
+            ("linux", "arm64"): "aarch64-linux-gnu",
+            ("macos", "x86_64"): "x86_64-apple-macos",
+            ("macos", "arm64"): "arm64-apple-macos",
+            ("windows", "x86_64"): "x86_64-pc-windows-msvc",
+            ("windows", "arm64"): "aarch64-pc-windows-msvc",
+        }
+        for (target_os, target_arch), triple in targets.items():
+            assembly = self.directory / ("%s-%s.s" % (target_os, target_arch))
+            result = tool(
+                "emit-asm",
+                source,
+                "-o",
+                assembly,
+                "--target-os",
+                target_os,
+                "--target-arch",
+                target_arch,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            assembled = self.directory / ("%s-%s.o" % (target_os, target_arch))
+            result = subprocess.run(
+                [clang, "--target=" + triple, "-c", str(assembly),
+                 "-o", str(assembled)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(result.returncode, 0,
+                             "%s: %s" % (triple, result.stderr))
+            self.assertTrue(assembled.exists())
+
+    # ------------------------------------------------------------------
+    # Build, link, execute
+    # ------------------------------------------------------------------
+
+    def test_build_and_execute(self):
+        source = self.directory / "main.drf"
+        write(source, program_exit(42))
+        result = tool("build", source, "-b", self.directory / "build")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        executable = executable_name(self.directory / "build", "main")
+        self.assertTrue(executable.exists())
+        self.assertIn("Built", result.stdout)
+        execution = subprocess.run([str(executable)], timeout=30)
+        self.assertEqual(execution.returncode, 42)
+
+    def test_build_keeps_intermediates(self):
+        source = self.directory / "main.drf"
+        write(source, program_exit(2))
+        build = self.directory / "build"
+        result = tool("build", source, "-b", build)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((build / "main.s").exists())
+        self.assertTrue((build / "main.o").exists() or
+                        (build / "main.obj").exists())
+
+    def test_build_removes_intermediates_when_requested(self):
+        source = self.directory / "main.drf"
+        write(source, program_exit(2))
+        build = self.directory / "build"
+        result = tool("build", source, "-b", build,
+                      "--no-keep-intermediates")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((build / "main.s").exists())
+        self.assertFalse((build / "main.o").exists())
+        self.assertFalse((build / "main.obj").exists())
+
+    def test_paths_with_spaces(self):
+        source = self.directory / "source with spaces" / "my program.drf"
+        write(source, program_exit(9))
+        build = self.directory / "build dir"
+        output = build / "my program"
+        result = tool("build", source, "-b", build, "-o", output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        actual = Path(str(output) + (".exe" if IS_WINDOWS else ""))
+        self.assertTrue(actual.exists())
+        self.assertEqual(subprocess.run([str(actual)], timeout=30).returncode, 9)
+
+    def test_run_propagates_exit_code_and_cleans_up(self):
+        source = self.directory / "main.drf"
+        write(source, program_exit(7))
+        result = tool("run", source, cwd=self.directory)
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertFalse((self.directory / "build").exists())
+
+    def test_run_accepts_program_arguments_after_separator(self):
+        source = self.directory / "main.drf"
+        write(source, program_exit(5))
+        result = tool("run", source, "--", "one", "two", cwd=self.directory)
+        self.assertEqual(result.returncode, 5, result.stderr)
+
+    def test_compiler_error_has_source_location(self):
+        source = self.directory / "bad.drf"
+        write(source, "i32 main() {\n    return missing;\n}\n")
+        result = tool("build", source)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("bad.drf:2:", result.stderr)
+        self.assertIn("undefined variable 'missing'", result.stderr)
+
+    # ------------------------------------------------------------------
+    # Configuration
+    # ------------------------------------------------------------------
+
+    def test_drift_toml_configuration(self):
+        source = self.directory / "main.drf"
+        write(source, program_exit(11))
+        write(
+            self.directory / "drift.toml",
+            '[build]\n'
+            'build_dir = "out"\n'
+            'output_name = "app"\n'
+            'keep_intermediates = false\n',
+        )
+        result = tool("build", source, cwd=self.directory)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        executable = executable_name(self.directory / "out", "app")
+        self.assertTrue(executable.exists())
+        self.assertFalse((self.directory / "out" / "main.s").exists())
+        self.assertEqual(subprocess.run([str(executable)], timeout=30).returncode, 11)
+
+    def test_environment_overrides_build_directory(self):
+        source = self.directory / "main.drf"
+        write(source, program_exit(13))
+        result = tool(
+            "build",
+            source,
+            cwd=self.directory,
+            env={"DRIFT_BUILD_DIR": "from-env"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        executable = executable_name(self.directory / "from-env", "main")
+        self.assertTrue(executable.exists())
+
+    def test_clean_removes_build_directory_only(self):
+        source = self.directory / "main.drf"
+        write(source, program_exit(1))
+        build = self.directory / "build"
+        self.assertEqual(tool("build", source, "-b", build).returncode, 0)
+        self.assertTrue(build.exists())
+        result = tool("clean", "-b", build, cwd=self.directory)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(build.exists())
+        self.assertTrue(source.exists())
+
+    # ------------------------------------------------------------------
+    # Tool discovery and failures
+    # ------------------------------------------------------------------
+
+    def test_doctor_reports_toolchain(self):
+        result = tool("doctor")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for label in ("Host OS:", "Host architecture:", "Target OS:",
+                      "Target architecture:", "Assembler:", "Linker:",
+                      "Toolchain status:"):
+            self.assertIn(label, result.stdout)
+        self.assertIn("available", result.stdout)
+
+    def test_missing_assembler_is_reported(self):
+        source = self.directory / "main.drf"
+        write(source, program_exit(1))
+        result = tool("build", source, "--assembler", "/definitely/missing-tool")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("assembler not found", result.stderr)
+
+    def test_missing_linker_is_reported(self):
+        source = self.directory / "main.drf"
+        write(source, program_exit(1))
+        result = tool("build", source, "--linker", "/definitely/missing-tool")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("linker not found", result.stderr)
+
+    def test_gnu_as_rejected_for_non_elf_target(self):
+        if IS_WINDOWS:
+            self.skipTest("uses the POSIX GNU assembler")
+        assembler = shutil.which("as")
+        if not assembler:
+            self.skipTest("as is not installed")
+        source = self.directory / "main.drf"
+        write(source, program_exit(1))
+        result = tool("build", source, "--target-os", "windows",
+                      "--assembler", assembler)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("GNU as is only compatible with ELF", result.stderr)
+
+    def test_raw_linker_is_rejected(self):
+        if IS_WINDOWS:
+            self.skipTest("POSIX ld path")
+        linker = shutil.which("ld")
+        if not linker:
+            self.skipTest("ld is not installed")
+        source = self.directory / "main.drf"
+        write(source, program_exit(1))
+        result = tool("build", source, "--linker", linker)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not supported directly", result.stderr)
+
+    def _mock_tool(self, name, body):
+        path = self.directory / name
+        write(path, "#!/bin/sh\n" + body + "\n")
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        return path
+
+    @unittest.skipIf(IS_WINDOWS, "POSIX shell wrappers")
+    def test_mock_assembler_and_linker_are_invoked(self):
+        real_cc = shutil.which("cc") or shutil.which("clang")
+        if not real_cc:
+            self.skipTest("a C compiler driver is not installed")
+        log = self.directory / "tool.log"
+        mock_assembler = self._mock_tool(
+            "mock_assembler",
+            'printf "AS %%s\\n" "$*" >> "%s"\nexec "%s" "$@"' % (log, real_cc),
+        )
+        mock_linker = self._mock_tool(
+            "mock_linker",
+            'printf "CC %%s\\n" "$*" >> "%s"\nexec "%s" "$@"' % (log, real_cc),
+        )
+        source = self.directory / "main.drf"
+        write(source, program_exit(4))
+        build = self.directory / "build"
+        result = tool("build", source, "-b", build,
+                      "--assembler", mock_assembler, "--linker", mock_linker)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = log.read_text(encoding="utf-8")
+        self.assertIn("AS ", text)
+        self.assertIn("CC ", text)
+        self.assertIn(".s", text)
+        self.assertIn(".o", text)
+        executable = executable_name(build, "main")
+        self.assertEqual(subprocess.run([str(executable)], timeout=30).returncode, 4)
+
+    @unittest.skipIf(IS_WINDOWS, "POSIX shell wrappers")
+    def test_debug_mode_passes_debug_flag_to_tools(self):
+        real_cc = shutil.which("cc") or shutil.which("clang")
+        if not real_cc:
+            self.skipTest("a C compiler driver is not installed")
+        log = self.directory / "debug.log"
+        mock_assembler = self._mock_tool(
+            "mock_assembler",
+            'printf "AS %%s\\n" "$*" >> "%s"\nexec "%s" "$@"' % (log, real_cc),
+        )
+        mock_linker = self._mock_tool(
+            "mock_linker",
+            'printf "CC %%s\\n" "$*" >> "%s"\nexec "%s" "$@"' % (log, real_cc),
+        )
+        source = self.directory / "main.drf"
+        write(source, program_exit(6))
+        result = tool("build", source, "-b", self.directory / "build",
+                      "--debug", "--assembler", mock_assembler,
+                      "--linker", mock_linker)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = log.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(any(line.startswith("AS ") and "-g" in line.split()
+                            for line in lines), lines)
+        self.assertTrue(any(line.startswith("CC ") and "-g" in line.split()
+                            for line in lines), lines)
+
+    @unittest.skipIf(IS_WINDOWS, "POSIX shell wrappers")
+    def test_assembler_failure_output_is_reported(self):
+        mock_as = self._mock_tool(
+            "bad_assembler",
+            'echo "mock assembler rejected the input" >&2\nexit 3',
+        )
+        source = self.directory / "main.drf"
+        write(source, program_exit(1))
+        result = tool("build", source, "--assembler", mock_as)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("assembler failed", result.stderr)
+        self.assertIn("exit code 3", result.stderr)
+        self.assertIn("mock assembler rejected the input", result.stderr)
+
+    @unittest.skipIf(IS_WINDOWS, "POSIX shell wrappers")
+    def test_linker_failure_output_is_reported(self):
+        mock_cc = self._mock_tool(
+            "bad_linker",
+            'echo "mock linker rejected the object" >&2\nexit 5',
+        )
+        source = self.directory / "main.drf"
+        write(source, program_exit(1))
+        result = tool("build", source, "--linker", mock_cc)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("linker failed", result.stderr)
+        self.assertIn("exit code 5", result.stderr)
+        self.assertIn("mock linker rejected the object", result.stderr)
+
+
+def main():
+    global BINARY
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--binary", required=True,
+                        help="path to the built drift executable")
+    arguments, remaining = parser.parse_known_args()
+    BINARY = Path(arguments.binary).resolve()
+    unittest.main(argv=[sys.argv[0]] + remaining, verbosity=2)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,2 +1,5 @@
+drift
 minicc
+minicc.exe
 *.s
+build/

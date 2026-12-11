@@ -1,5 +1,10 @@
 # Drift-LLVM
 
+> **Note:** The C implementation of the Drift compiler currently lives in
+> [`simplified/`](simplified/README.md). It supports native builds on Linux,
+> macOS, and Windows. The text below describes the older Drift-LLVM proof of
+> concept.
+
 Drift-LLVM is a native compiler for the Drift language. It reuses the existing
 `Drift-Interpreter` lexer, parser, and AST, performs a compiler-specific semantic pass,
 emits textual LLVM IR, and uses the host LLVM/clang toolchain to verify the module, produce an

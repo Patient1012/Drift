@@ -1,0 +1,546 @@
+/*
+ * x86.c - x86-64 code generator (System V AMD64 ABI).
+ *
+ * Integer results live in eax; double results live in xmm0. Local variables
+ * are stored at [rbp - offset].
+ *
+ * Part of the Drift compiler, split out of the original monolithic drift.c.
+ * See drift.h for the shared declarations.
+ *
+ * --- Changes for while/for loops ---
+ *
+ * generate_x86_statement() now handles NODE_WHILE and NODE_FOR:
+ *
+ *   while:
+ *     .Lstart:
+ *       <condition>          ; test eax, eax
+ *       je      .Lend
+ *       <body>
+ *       jmp     .Lstart
+ *     .Lend:
+ *
+ *   for:
+ *     <initializer>          ; emitted once before the loop
+ *     .Lstart:
+ *       <condition>          ; test eax, eax
+ *       je      .Lend
+ *       <body>
+ *       <update>             ; i = i + 1
+ *       jmp     .Lstart
+ *     .Lend:
+ */
+
+#include "drift.h"
+#include <string.h>
+
+/* The return type of the function currently being emitted. */
+static Type current_return_type;
+
+/* Forward declarations (mutually recursive expression/statement). */
+static void generate_x86_expression(struct ASTNode *node, Type wanted);
+static void generate_x86_statement(struct ASTNode *node);
+
+/* Integer results live in eax; double results live in xmm0. */
+static void emit_x86_convert_result(int result_is_float, Type wanted) {
+    if (result_is_float == is_float_type(wanted)) {
+        return;
+    }
+
+    if (is_float_type(wanted)) {
+        emit("    cvtsi2sd xmm0, eax");
+    } else {
+        emit("    cvttsd2si eax, xmm0");
+    }
+}
+
+/* Load a local into eax (or xmm0 for f64), sign-extending narrow types. */
+static void emit_x86_load_local(struct Local *local, Type wanted) {
+    switch (local->type) {
+    case TYPE_F64:
+        emit("    movsd   xmm0, QWORD PTR [rbp-%d]", local->offset);
+        break;
+    case TYPE_I16:
+        emit("    movsx   eax, WORD PTR [rbp-%d]", local->offset);
+        break;
+    case TYPE_CHAR:
+        emit("    movsx   eax, BYTE PTR [rbp-%d]", local->offset);
+        break;
+    default:
+        emit("    mov     eax, DWORD PTR [rbp-%d]", local->offset);
+        break;
+    }
+
+    emit_x86_convert_result(local->type == TYPE_F64, wanted);
+}
+
+/* Store the low bits of eax/xmm0 according to the variable's type. */
+static void emit_x86_store_local(struct Local *local) {
+    switch (local->type) {
+    case TYPE_F64:
+        emit("    movsd   QWORD PTR [rbp-%d], xmm0", local->offset);
+        break;
+    case TYPE_I8:
+        emit("    mov     BYTE PTR  [rbp-%d], al", local->offset);
+        break;
+    case TYPE_I16:
+        emit("    mov     WORD PTR [rbp-%d], ax", local->offset);
+        break;
+    case TYPE_CHAR:
+        emit("    mov     BYTE PTR [rbp-%d], al", local->offset);
+        break;
+    default:
+        emit("    mov     DWORD PTR [rbp-%d], eax", local->offset);
+        break;
+    }
+}
+
+/*
+ * Double comparisons use ucomisd. The parity flag marks unordered (NaN)
+ * results, so equality excludes it and inequality includes it.
+ */
+static void emit_x86_float_compare(TokenType op) {
+    emit("    ucomisd xmm0, xmm1");
+
+    switch (op) {
+    case TOK_LT:
+        emit("    setb    al");
+        emit("    setnp   dl");
+        emit("    and     al, dl");
+        break;
+    case TOK_GT:
+        emit("    seta    al");
+        break;
+    case TOK_EQ:
+        emit("    sete    al");
+        emit("    setnp   dl");
+        emit("    and     al, dl");
+        break;
+    case TOK_NEQ:
+        emit("    setne   al");
+        emit("    setp    dl");
+        emit("    or      al, dl");
+        break;
+    default:
+        error("unknown comparison operator");
+    }
+
+    emit("    movzx   eax, al");
+}
+
+/*
+ * Generate an expression, leaving the result in eax for integer types or
+ * xmm0 for f64. `wanted` lets literals and integer variables adapt to a
+ * floating-point context, e.g. `f64 x = 1 + 2.5;`.
+ */
+static void generate_x86_expression(struct ASTNode *node, Type wanted) {
+    switch (node->type) {
+    case NODE_NUMBER:
+        emit("    mov     eax, %d", node->number.value);
+        emit_x86_convert_result(0, wanted);
+        break;
+
+    case NODE_FNUMBER:
+        emit("    movsd   xmm0, QWORD PTR [rip + %s]",
+             float_label(add_float_literal(node->float_number.value)));
+        emit_x86_convert_result(1, wanted);
+        break;
+
+    case NODE_IDENTIFIER: {
+        struct Local *local = find_local(node->identifier.name);
+        if (!local) {
+            error_at(node->line, "undefined variable '%s'",
+                     node->identifier.name);
+        }
+        emit_x86_load_local(local, wanted);
+        break;
+    }
+
+    case NODE_BINARY: {
+        Type operand_type = binary_operand_type(node);
+        int operands_are_float = is_float_type(operand_type);
+        int result_is_float;
+
+        /*
+         * Evaluate left, save it, evaluate right, then bring left back.
+         * Floating-point values are saved as eight bytes on the stack.
+         */
+        generate_x86_expression(node->binary.left, operand_type);
+        if (operands_are_float) {
+            emit("    sub     rsp, 8");
+            emit("    movsd   QWORD PTR [rsp], xmm0");
+        } else {
+            emit("    push    rax");
+        }
+
+        generate_x86_expression(node->binary.right, operand_type);
+        if (operands_are_float) {
+            /* Keep right in xmm1 and restore left into xmm0. */
+            emit("    movsd   xmm1, xmm0");
+            emit("    movsd   xmm0, QWORD PTR [rsp]");
+            emit("    add     rsp, 8");
+        } else {
+            emit("    mov     ecx, eax");
+            emit("    pop     rax");
+        }
+
+        if (is_comparison_op(node->binary.op)) {
+            if (operands_are_float) {
+                emit_x86_float_compare(node->binary.op);
+            } else {
+                switch (node->binary.op) {
+                case TOK_LT:
+                    emit("    cmp     eax, ecx");
+                    emit("    setl    al");
+                    emit("    movzx   eax, al");
+                    break;
+                case TOK_GT:
+                    emit("    cmp     eax, ecx");
+                    emit("    setg    al");
+                    emit("    movzx   eax, al");
+                    break;
+                case TOK_EQ:
+                    emit("    cmp     eax, ecx");
+                    emit("    sete    al");
+                    emit("    movzx   eax, al");
+                    break;
+                case TOK_NEQ:
+                    emit("    cmp     eax, ecx");
+                    emit("    setne   al");
+                    emit("    movzx   eax, al");
+                    break;
+                default:
+                    error("unknown comparison operator");
+                }
+            }
+            result_is_float = 0;
+        } else {
+            switch (node->binary.op) {
+            case TOK_PLUS:
+                if (operands_are_float) {
+                    emit("    addsd   xmm0, xmm1");
+                } else {
+                    emit("    add     eax, ecx");
+                }
+                break;
+            case TOK_MINUS:
+                if (operands_are_float) {
+                    emit("    subsd   xmm0, xmm1");
+                } else {
+                    emit("    sub     eax, ecx");
+                }
+                break;
+            case TOK_STAR:
+                if (operands_are_float) {
+                    emit("    mulsd   xmm0, xmm1");
+                } else {
+                    emit("    imul    eax, ecx");
+                }
+                break;
+            case TOK_SLASH:
+                if (operands_are_float) {
+                    emit("    divsd   xmm0, xmm1");
+                } else {
+                    emit("    cdq");
+                    emit("    idiv    ecx");
+                }
+                break;
+            default:
+                error("unknown binary operator");
+            }
+            result_is_float = operands_are_float;
+        }
+
+        emit_x86_convert_result(result_is_float, wanted);
+        break;
+    }
+
+    case NODE_CALL: {
+        const char *integer_registers[] =
+            {"rdi", "rsi", "rdx", "rcx", "r8", "r9"};
+        struct ASTNode *function = find_function(node->call.name);
+        Type return_type =
+            function ? function->function.return_type : TYPE_I32;
+        int integer_index = 0;
+        int float_index = 0;
+        int i;
+
+        /*
+         * System V uses separate register sequences for integers (rdi...)
+         * and doubles (xmm0...). Generate in reverse, save each result on
+         * the stack, then load the registers in argument order.
+         */
+        for (i = node->call.argument_count - 1; i >= 0; i--) {
+            Type argument_type = call_argument_type(node, i);
+            generate_x86_expression(node->call.arguments[i], argument_type);
+            if (is_float_type(argument_type)) {
+                emit("    sub     rsp, 8");
+                emit("    movsd   QWORD PTR [rsp], xmm0");
+            } else {
+                emit("    push    rax");
+            }
+        }
+
+        for (i = 0; i < node->call.argument_count; i++) {
+            Type argument_type = call_argument_type(node, i);
+
+            if (is_float_type(argument_type)) {
+                if (float_index < 8) {
+                    emit("    movsd   xmm%d, QWORD PTR [rsp]", float_index++);
+                }
+                emit("    add     rsp, 8");
+            } else {
+                if (integer_index < 6) {
+                    emit("    pop     %s",
+                         integer_registers[integer_index++]);
+                } else {
+                    emit("    add     rsp, 8");
+                }
+            }
+        }
+
+        emit("    xor     eax, eax");
+        emit("    call    %s", platform_symbol(node->call.name));
+        emit_x86_convert_result(is_float_type(return_type), wanted);
+        break;
+    }
+
+    default:
+        error_at(node->line, "unexpected node in expression");
+    }
+}
+
+static void generate_x86_statement(struct ASTNode *node) {
+    int i;
+
+    switch (node->type) {
+    case NODE_RETURN:
+        generate_x86_expression(node->return_statement.expression,
+                                current_return_type);
+        if (current_return_type == TYPE_I16) {
+            emit("    movsx   eax, ax");
+        } else if (current_return_type == TYPE_CHAR) {
+            emit("    movsx   eax, al");
+        } else if (current_return_type == TYPE_F64) {
+            emit("    cvttsd2si eax, xmm0");
+        }
+        emit("    leave");
+        emit("    ret");
+        break;
+
+    case NODE_VAR_DECL: {
+        struct Local *local = add_local(node->var_decl.name, node->var_decl.type);
+        if (node->var_decl.initializer) {
+            generate_x86_expression(node->var_decl.initializer, local->type);
+            emit_x86_store_local(local);
+        }
+        break;
+    }
+
+    case NODE_ASSIGN: {
+        struct Local *local = find_local(node->assign.name);
+        if (!local) {
+            error_at(node->line, "undefined variable '%s'",
+                     node->assign.name);
+        }
+        generate_x86_expression(node->assign.expression, local->type);
+        emit_x86_store_local(local);
+        break;
+    }
+
+    case NODE_IF: {
+        /*
+         * If the condition is zero, jump to the else branch (or past the
+         * whole statement when there is no else).
+         */
+        int else_label = new_label();
+        int end_label = new_label();
+
+        generate_x86_expression(node->if_statement.condition, TYPE_I32);
+        emit("    test    eax, eax");
+        emit("    je      .L%d",
+             node->if_statement.else_body ? else_label : end_label);
+
+        for (i = 0; i < node->if_statement.then_body->block.count; i++) {
+            generate_x86_statement(
+                node->if_statement.then_body->block.statements[i]);
+        }
+
+        if (node->if_statement.else_body) {
+            emit("    jmp     .L%d", end_label);
+            emit(".L%d:", else_label);
+
+            for (i = 0; i < node->if_statement.else_body->block.count; i++) {
+                generate_x86_statement(
+                    node->if_statement.else_body->block.statements[i]);
+            }
+        }
+
+        emit(".L%d:", end_label);
+        break;
+    }
+
+    /*
+     * --- while loop (x86-64) ---
+     *
+     * Label pattern: start label, test, exit label, body, jump back.
+     */
+    case NODE_WHILE: {
+        int start_label = new_label();
+        int end_label = new_label();
+
+        emit(".L%d:", start_label);
+        generate_x86_expression(node->while_statement.condition, TYPE_I32);
+        emit("    test    eax, eax");
+        emit("    je      .L%d", end_label);
+
+        for (i = 0; i < node->while_statement.body->block.count; i++) {
+            generate_x86_statement(
+                node->while_statement.body->block.statements[i]);
+        }
+
+        emit("    jmp     .L%d", start_label);
+        emit(".L%d:", end_label);
+        break;
+    }
+
+    /*
+     * --- for loop (x86-64) ---
+     *
+     * Emit the initializer once, then: condition → body → update → jump back.
+     */
+    case NODE_FOR: {
+        int start_label = new_label();
+        int end_label = new_label();
+
+        generate_x86_statement(node->for_statement.initializer);
+
+        emit(".L%d:", start_label);
+        generate_x86_expression(node->for_statement.condition, TYPE_I32);
+        emit("    test    eax, eax");
+        emit("    je      .L%d", end_label);
+
+        for (i = 0; i < node->for_statement.body->block.count; i++) {
+            generate_x86_statement(
+                node->for_statement.body->block.statements[i]);
+        }
+
+        generate_x86_statement(node->for_statement.update);
+        emit("    jmp     .L%d", start_label);
+        emit(".L%d:", end_label);
+        break;
+    }
+
+    case NODE_EXPRESSION_STATEMENT:
+        generate_x86_expression(node->expression_statement.expression,
+                                TYPE_I32);
+        break;
+
+    case NODE_BLOCK:
+        for (i = 0; i < node->block.count; i++) {
+            generate_x86_statement(node->block.statements[i]);
+        }
+        break;
+
+    default:
+        error_at(node->line, "unexpected statement type");
+    }
+}
+
+/*
+ * Emit a complete function: label, prologue, body, and epilogue.
+ *
+ * Integer parameters use rdi/rsi/... (or their 16/8-bit forms for i16 and
+ * char); double parameters use xmm0... . Narrow locals still get a 4-byte
+ * stack slot, while f64 locals get an 8-byte slot.
+ */
+static void generate_x86_function(struct ASTNode *function) {
+    const char *integer_32[] =
+        {"edi", "esi", "edx", "ecx", "r8d", "r9d"};
+    const char *integer_16[] =
+        {"di", "si", "dx", "cx", "r8w", "r9w"};
+    const char *integer_8[] =
+        {"dil", "sil", "dl", "cl", "r8b", "r9b"};
+    int total_frame = prepare_frame(function);
+    int integer_index = 0;
+    int float_index = 0;
+    int i;
+
+    current_return_type = function->function.return_type;
+
+    emit("");
+    emit("    .globl  %s", platform_symbol(function->function.name));
+    if (target_object_format == DRIFT_FORMAT_ELF) {
+        emit("    .type   %s, @function",
+             platform_symbol(function->function.name));
+    }
+    emit("%s:", platform_symbol(function->function.name));
+    emit("    push    rbp");
+    emit("    mov     rbp, rsp");
+
+    if (total_frame > 0) {
+        emit("    sub     rsp, %d", total_frame);
+    }
+
+    for (i = 0; i < function->function.parameter_count; i++) {
+        Type type = function->function.parameter_types[i];
+
+        if (is_float_type(type)) {
+            if (float_index < 8) {
+                emit("    movsd   QWORD PTR [rbp-%d], xmm%d",
+                     locals[i].offset, float_index++);
+            }
+        } else if (integer_index < 6) {
+            switch (type) {
+            case TYPE_I16:
+                emit("    mov     WORD PTR [rbp-%d], %s",
+                     locals[i].offset, integer_16[integer_index]);
+                break;
+            case TYPE_CHAR:
+                emit("    mov     BYTE PTR [rbp-%d], %s",
+                     locals[i].offset, integer_8[integer_index]);
+                break;
+            default:
+                emit("    mov     DWORD PTR [rbp-%d], %s",
+                     locals[i].offset, integer_32[integer_index]);
+                break;
+            }
+            integer_index++;
+        }
+    }
+
+    for (i = 0; i < function->function.body->block.count; i++) {
+        generate_x86_statement(function->function.body->block.statements[i]);
+    }
+
+    /* Functions without a return statement return 0. */
+    emit("    xor     eax, eax");
+    if (is_float_type(current_return_type)) {
+        emit("    pxor    xmm0, xmm0");
+    }
+    emit("    leave");
+    emit("    ret");
+}
+
+void generate_x86_program(struct ASTNode *program) {
+    int i;
+
+    float_literal_count = 0;
+    emit("    .intel_syntax noprefix");
+    emit("    .text");
+
+    for (i = 0; i < program->program.count; i++) {
+        generate_x86_function(program->program.functions[i]);
+    }
+
+    if (float_literal_count > 0) {
+        emit("");
+        emit_readonly_data_section();
+        emit("    .p2align 3");
+        for (i = 0; i < float_literal_count; i++) {
+            emit("%s:", float_label(i));
+            emit("    .double %.17g", float_literals[i]);
+        }
+    }
+
+    emit_elf_notes();
+}

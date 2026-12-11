@@ -1,32 +1,284 @@
-# Simplified MiniC compiler
+# Simplified Drift compiler
 
-A single-file version of the MiniC compiler, written to be easy to read.
+A small native compiler for the Drift programming language. It parses Drift
+source, generates x86-64 or ARM64 assembly, and drives the host platform's
+assembler and linker to produce a native executable.
 
-The original split-up source in `../src/` is left untouched. This copy keeps
-the same language and generated assembly, but uses one file and clearer names.
+The compiler is portable C11. Linux, macOS, and Windows builds share the same
+frontend and backends; only process execution and path handling are
+platform-specific.
+
+```
+main.c            program entry point (calls drift_main)
+driver.c          commands, option parsing, build/run/clean/doctor orchestration
+lexer.c           turns source text into tokens
+parser.c          turns tokens into an AST (including while/for loops)
+codegen.c         shared helpers: labels, locals, frame, type inference
+x86.c             x86-64 backend (including while/for codegen)
+arm.c             ARM64 backend (including while/for codegen)
+toolchain.c       host/target detection, tool discovery, assembler/linker invocation
+config.c          drift.toml and environment configuration
+platform_posix.c  POSIX paths, process execution, tool lookup
+platform_windows.c Windows paths, CreateProcess, tool lookup
+drift.h           shared types and declarations
+```
+
+## Requirements
+
+Drift does not ship an assembler or linker. It uses the native tools already
+installed on the machine.
+
+| Host | Default assembler | Default linker driver | Object format |
+| --- | --- | --- | --- |
+| Linux | `as` (GNU), else `clang` / `cc` | `cc`, `clang`, or `gcc` | ELF |
+| macOS | `clang`, else `cc` | `clang`, else `cc` | Mach-O |
+| Windows | `clang`, `gcc`, or `cc` | `clang`, `gcc`, or `cc` | COFF |
+
+The linker must be a **compiler driver** (`cc`, `clang`, or `gcc`), because the
+driver supplies the C runtime startup files and platform libraries. Raw
+linkers such as `ld`, `ld.lld`, `lld-link`, and `link.exe` are rejected with a
+clear error.
+
+GNU `as` is only accepted for ELF targets. For macOS and Windows targets,
+configure `clang` as the assembler (or use a driver that understands the
+target).
+
+Run `drift doctor` to see what was detected:
+
+```sh
+$ drift doctor
+Drift 0.3.0
+Host OS:             linux
+Host architecture:   x86_64
+Target OS:           linux
+Target architecture: x86_64
+Object format:       ELF
+Assembler:           /usr/bin/as (GNU assembler)
+Linker:              /usr/bin/cc (compiler driver)
+...
+Toolchain status:    available
+Problems:            none
+```
 
 ## Build
+
+With `make`:
 
 ```sh
 make
 ```
 
-## Use
+This produces `drift` (and a compatibility copy named `minicc`).
+
+With CMake:
 
 ```sh
-./minicc program.mc > program.s
-cc program.s -o program
-./program
+cmake -S . -B build
+cmake --build build
 ```
 
-Choose a target with `-arch`:
+CMake also registers the end-to-end test suite with CTest.
+
+## Commands
+
+```text
+drift build <file>          Compile, assemble, and link a native executable.
+drift compile <file>        Emit assembly to stdout (or to --output).
+drift emit-asm <file>       Write assembly to the build directory (or --output).
+drift run <file> [-- args]  Build and run the program, forwarding its exit code.
+drift clean                 Remove generated build artifacts.
+drift doctor                Report detected tools and configuration problems.
+drift version               Print the compiler version.
+drift help                  Show the full command reference.
+```
+
+Common options:
+
+```text
+-o, --output <path>          Output path ('-' means stdout for emit-asm/compile)
+-b, --build-dir <dir>        Build output directory (default: build)
+    --target-os <os>         linux, macos, windows
+    --target-arch <arch>     x86_64, arm64
+    --assembler <path>       Explicit assembler executable or name
+    --linker <path>          Explicit linker driver executable or name
+    --config <path>          Configuration file (default: drift.toml)
+    --keep-intermediates     Keep generated .s and object files
+    --no-keep-intermediates  Remove intermediate files after building
+    --debug                  Select debug build mode
+    --release                Select release build mode
+-v, --verbose                Print toolchain details during run
+-h, --help                   Show help
+-V, --version                Print the version
+```
+
+### Examples
+
+Build an executable under `build/`:
 
 ```sh
-./minicc -arch x86_64 program.mc
-./minicc -arch arm64 program.mc
+drift build examples/return42.drf
+./build/return42
 ```
 
-Add `-macos` when assembling/linking on macOS (it prefixes symbols with `_`).
+Compile and run, forwarding the program's exit code:
+
+```sh
+drift run examples/return42.drf
+echo $?          # 42
+```
+
+Pass arguments to the program after `--`:
+
+```sh
+drift run program.drf -- first second
+```
+
+Emit assembly only:
+
+```sh
+drift emit-asm program.drf -o program.s
+drift compile program.drf > program.s
+```
+
+Choose a target explicitly:
+
+```sh
+drift build program.drf --target-os linux --target-arch arm64
+```
+
+Keep the intermediate `.s` and object file:
+
+```sh
+drift build program.drf --keep-intermediates
+```
+
+Remove generated artifacts:
+
+```sh
+drift clean
+drift clean -b out
+```
+
+### Legacy interface
+
+The original single-command interface still works and emits assembly to
+stdout:
+
+```sh
+drift program.drf
+drift -arch x86_64 program.drf
+drift -arch arm64 program.drf
+drift -macos program.drf
+```
+
+`-macos` is equivalent to targeting macOS with the current architecture.
+
+## Build output
+
+By default artifacts are written under `build/`:
+
+```
+build/
+  program.s       generated assembly (kept with --keep-intermediates)
+  program.o       object file (ELF/Mach-O; .obj on COFF)
+  program         executable (program.exe on Windows)
+```
+
+`run` builds in a temporary directory and removes it afterwards, so a plain
+`drift run` does not leave build output behind. Passing
+`--keep-intermediates` makes `run` use the normal build directory and keep the
+artifacts.
+
+## Configuration
+
+Drift reads an optional `drift.toml` from the current working directory. Keys
+may appear at the top level or under `[target]`, `[toolchain]`, or `[build]`
+sections (sections are accepted and ignored). Unknown keys are ignored so
+newer project files remain readable.
+
+```toml
+[build]
+build_dir = "out"
+output_name = "app"
+keep_intermediates = false
+debug = true
+
+[target]
+target_os = "linux"
+target_arch = "arm64"
+
+[toolchain]
+assembler = "clang"
+linker = "clang"
+```
+
+Recognized keys:
+
+| Key | Aliases | Meaning |
+| --- | --- | --- |
+| `target_os` | `os` | `linux`, `macos`/`darwin`, `windows` |
+| `target_arch` | `arch`, `architecture` | `x86_64`/`amd64`/`x64`, `arm64`/`aarch64` |
+| `assembler` | | Assembler executable or name |
+| `linker` | | Linker driver executable or name |
+| `build_dir` | `output_dir`, `out_dir` | Build output directory |
+| `output_name` | `output` | Executable file name (without suffix) |
+| `keep_intermediates` | `keep_asm` | Keep `.s` and object files |
+| `debug` | | Add debug information (`-g`) and mark debug mode |
+
+Environment variables override `drift.toml`:
+
+```text
+DRIFT_TARGET_OS, DRIFT_TARGET_ARCH, DRIFT_ASSEMBLER, DRIFT_LINKER,
+DRIFT_BUILD_DIR, DRIFT_OUTPUT_NAME, DRIFT_KEEP_INTERMEDIATES,
+DRIFT_DEBUG, DRIFT_CONFIG
+```
+
+Command-line options override both. Precedence is:
+
+```
+defaults  <  drift.toml  <  environment  <  command line
+```
+
+## Cross-compilation
+
+`--target-os` / `--target-arch` change the assembly dialect and the
+`--target=` triple passed to `clang`. Drift can generate and assemble objects
+for all six OS/architecture combinations when a suitable clang is installed.
+
+Actual linking and execution of a foreign target still require that target's
+sysroot, runtime libraries, and linker. In those cases `drift doctor` reports
+cross-compilation and warns that a matching sysroot/toolchain must be
+available. Drift does not bundle or download a cross toolchain.
+
+Windows support is native only: the compiler emits COFF and links with the
+Windows C runtime through `clang`/`gcc`/`cc`. The x86-64 backend uses its own
+consistent internal calling convention (not the full Microsoft x64 ABI), so
+externally provided libraries that depend on the Windows ABI are not
+supported yet.
+
+## Tests
+
+The end-to-end suite drives the real CLI and is written in Python 3:
+
+```sh
+python3 tests/run_tests.py --binary ./drift
+```
+
+or, from this directory:
+
+```sh
+make test
+```
+
+The suite covers CLI parsing, target-specific assembly, real assembling and
+linking when tools are available, executable generation and exit codes, paths
+with spaces, configuration precedence, tool discovery, `doctor` reporting, and
+error propagation. Mock tools verify the exact assembler/linker invocation and
+failure reporting. Cross-assembly of all six targets is checked with `clang`
+when it is available.
+
+CI runs the suite on Linux, macOS, and Windows (MinGW). See
+`.github/workflows/ci.yml`.
 
 ## Language
 
@@ -52,11 +304,44 @@ Supported types:
 
 Supported: `+ - * /`, `< > == !=`, integer, floating-point (`1.5`, `2e3`) and
 character (`'A'`, `'\n'`) literals, variables, assignment, `if`/`else`,
-functions, parameters, calls and recursion. Mixed integer/`f64` expressions
-convert the integer operand to a double. Narrow integers are stored at their
-declared width but arithmetic is done at 32 bits.
+`while` loops, `for` loops, functions, parameters, calls and recursion. Mixed
+integer/`f64` expressions convert the integer operand to a double. Narrow
+integers are stored at their declared width but arithmetic is done at 32 bits.
 
-There are no loops, pointers, strings, casts, or unsigned types. `i8`, `i64`,
+### `while` loops
+
+```c
+i32 total = 0;
+i32 i = 1;
+while (i < 6) {
+    total = total + i;
+    i = i + 1;
+}
+return total;  // 15
+```
+
+The condition is enclosed in parentheses and the body is a brace-delimited
+block. The condition is evaluated before each iteration.
+
+### `for` loops
+
+```c
+i32 total = 0;
+for (i32 i = 0; i < 5; i = i + 1) {
+    total = total + i;
+}
+return total;  // 10
+```
+
+The `for` loop has the form `for (init; condition; update) { body }`. The
+initializer declares the loop counter. Its type is optional:
+
+- `for (i32 i = 0; ...)` — uses the written type
+- `for (i = 0; ...)` — omits the type, defaults to `i32`
+
+The update is typically an assignment such as `i = i + 1`.
+
+There are no pointers, strings, casts, or unsigned types. `i8`, `i64`,
 `f32`, and `str` are reserved but not implemented yet.
 
 See `types.drf` for a program that exercises all four implemented types; it
@@ -64,20 +349,20 @@ should exit with code `42`.
 
 ## Reading order
 
-The file is arranged in the same order as the compiler pipeline:
+The compiler pipeline is arranged across modules in this order:
 
-1. Tokens
-2. Abstract syntax tree
-3. Global state
-4. Lexer
-5. Parser
-6. Shared code-generation helpers
-7. x86-64 generator
-8. ARM64 generator
-9. Driver (`main`)
+1. `drift.h`      — shared types and declarations
+2. `lexer.c`      — tokens and lexer
+3. `parser.c`     — AST and parser (including while/for)
+4. `codegen.c`    — shared code-generation helpers
+5. `x86.c`        — x86-64 generator (including while/for)
+6. `arm.c`        — ARM64 generator (including while/for)
+7. `toolchain.c`  — target detection, tool discovery, tool invocation
+8. `config.c`     — configuration loading and precedence
+9. `driver.c`     — commands, CLI, build pipeline
+10. `main.c`      — entry point
 
 ## Extending the compiler
 
 See [EXTENDING.md](EXTENDING.md) for a step-by-step guide to adding
-features, with worked examples for `else if`, a new operator, a `while`
-loop, and new types.
+features.

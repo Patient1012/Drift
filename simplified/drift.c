@@ -12,6 +12,7 @@
  *   - integer, floating-point and character literals
  *   - local variables and assignment
  *   - if / else
+ *   - while and for loops
  *   - functions, parameters, calls and recursion
  *
  * Usage:
@@ -62,6 +63,8 @@ typedef enum {
     /* keywords */
     TOK_IF,
     TOK_ELSE,
+    TOK_WHILE,
+    TOK_FOR,
     TOK_RETURN,
     TOK_BOOL,
     TOK_TRUE,
@@ -190,6 +193,8 @@ typedef enum {
     NODE_BLOCK,                 /* { statements... } */
     NODE_RETURN,                /* return expression; */
     NODE_IF,                    /* if (condition) { ... } else { ... } */
+    NODE_WHILE,                 /* while (condition) { ... } */
+    NODE_FOR,                   /* for (init; condition; update) { ... } */
     NODE_VAR_DECL,              /* i32 name = expression; */
     NODE_ASSIGN,                /* name = expression; */
     NODE_BINARY,                /* left op right */
@@ -273,6 +278,29 @@ struct ASTNode {
             ASTNode *then_body;
             ASTNode *else_body;
         } if_statement;
+
+        /*
+         * NODE_WHILE
+         * `condition` is evaluated before each iteration; `body` is a
+         * NODE_BLOCK that runs while the condition is true.
+         */
+        struct {
+            ASTNode *condition;
+            ASTNode *body;
+        } while_statement;
+
+        /*
+         * NODE_FOR
+         * `initializer` is a NODE_VAR_DECL declaring the loop counter.
+         * The type is optional: when omitted it defaults to i32.
+         * `condition` and `update` are expressions, `body` is a NODE_BLOCK.
+         */
+        struct {
+            ASTNode *initializer;
+            ASTNode *condition;
+            ASTNode *update;
+            ASTNode *body;
+        } for_statement;
 
         /*
          * NODE_VAR_DECL
@@ -597,6 +625,10 @@ static void next_token(void) {
             token.type = TOK_ELSE;
         } else if (strcmp(token.name, "return") == 0) {
             token.type = TOK_RETURN;
+        } else if (strcmp(token.name, "while") == 0) {
+            token.type = TOK_WHILE;
+        } else if (strcmp(token.name, "for") == 0) {
+            token.type = TOK_FOR;
         } else if (strcmp(token.name, "bool") == 0) {
             token.type = TOK_BOOL;
         } else if (strcmp(token.name, "true") == 0) {
@@ -670,6 +702,8 @@ static const char *token_type_name(TokenType type) {
     case TOK_FALSE:  return "false";
     case TOK_IF:     return "if";
     case TOK_ELSE:   return "else";
+    case TOK_WHILE:  return "while";
+    case TOK_FOR:    return "for";
     case TOK_RETURN: return "return";
     case TOK_IDENT:  return "identifier";
     case TOK_NUM:    return "number";
@@ -768,6 +802,16 @@ static ASTNode *new_node(NodeType type) {
 
 static ASTNode *parse_expression(void);
 static ASTNode *parse_statement(void);
+
+/*
+ * Return true when the token is one of the type keywords that can start
+ * a declaration.
+ */
+static int is_type_token(TokenType type) {
+    return type == TOK_I8 || type == TOK_I16 || type == TOK_I32 ||
+           type == TOK_I64 || type == TOK_F32 || type == TOK_F64 ||
+           type == TOK_CHAR || type == TOK_BOOL || type == TOK_STR;
+}
 
 /*
  * Read a type keyword and advance past it. Only the types implemented by
@@ -1017,6 +1061,102 @@ static ASTNode *parse_statement(void) {
             node->if_statement.else_body = parse_block();
             expect(TOK_RBRACE);
         }
+
+        return node;
+    }
+
+    if (token.type == TOK_FOR) {
+        ASTNode *node;
+        ASTNode *initializer = NULL;
+        next_token();
+
+        node = new_node(NODE_FOR);
+        expect(TOK_LPAREN);
+
+        /* Initializer: declare the loop counter. The type is optional;
+         * `for (i = 0; ...)` defaults to i32, while
+         * `for (i32 i = 0; ...)` uses the written type. */
+        if (is_type_token(token.type)) {
+            Type type = parse_type();
+            if (token.type != TOK_IDENT) {
+                error("expected a variable name after type");
+            }
+            {
+                char name[MAX_NAME];
+                strcpy(name, token.name);
+                next_token();
+                expect(TOK_ASSIGN);
+                initializer = new_node(NODE_VAR_DECL);
+                initializer->var_decl.type = type;
+                strcpy(initializer->var_decl.name, name);
+                initializer->var_decl.initializer = parse_expression();
+            }
+        } else if (token.type == TOK_IDENT) {
+            char name[MAX_NAME];
+            strcpy(name, token.name);
+            next_token();
+            expect(TOK_ASSIGN);
+            initializer = new_node(NODE_VAR_DECL);
+            initializer->var_decl.type = TYPE_I32;
+            strcpy(initializer->var_decl.name, name);
+            initializer->var_decl.initializer = parse_expression();
+        } else {
+            error("expected a type or variable name in 'for' initializer");
+        }
+
+        node->for_statement.initializer = initializer;
+
+        expect(TOK_SEMI);
+        node->for_statement.condition = parse_expression();
+        expect(TOK_SEMI);
+
+        /* Update: typically an assignment such as `i = i + 1`. It is
+         * followed by ')' rather than ';', so parse it directly. */
+        {
+            ASTNode *update = NULL;
+            if (token.type == TOK_IDENT) {
+                LexerState saved = save_lexer();
+                char name[MAX_NAME];
+                strcpy(name, token.name);
+                next_token();
+                if (token.type == TOK_ASSIGN) {
+                    next_token();
+                    update = new_node(NODE_ASSIGN);
+                    strcpy(update->assign.name, name);
+                    update->assign.expression = parse_expression();
+                } else {
+                    restore_lexer(saved);
+                }
+            }
+            if (!update) {
+                ASTNode *expression = parse_expression();
+                update = new_node(NODE_EXPRESSION_STATEMENT);
+                update->expression_statement.expression = expression;
+            }
+            node->for_statement.update = update;
+        }
+
+        expect(TOK_RPAREN);
+
+        expect(TOK_LBRACE);
+        node->for_statement.body = parse_block();
+        expect(TOK_RBRACE);
+
+        return node;
+    }
+
+    if (token.type == TOK_WHILE) {
+        ASTNode *node;
+        next_token();
+
+        node = new_node(NODE_WHILE);
+        expect(TOK_LPAREN);
+        node->while_statement.condition = parse_expression();
+        expect(TOK_RPAREN);
+
+        expect(TOK_LBRACE);
+        node->while_statement.body = parse_block();
+        expect(TOK_RBRACE);
 
         return node;
     }
@@ -1321,6 +1461,11 @@ static void scan_locals(ASTNode *node) {
     } else if (node->type == NODE_IF) {
         scan_locals(node->if_statement.then_body);
         scan_locals(node->if_statement.else_body);
+    } else if (node->type == NODE_WHILE) {
+        scan_locals(node->while_statement.body);
+    } else if (node->type == NODE_FOR) {
+        scan_locals(node->for_statement.initializer);
+        scan_locals(node->for_statement.body);
     } else if (node->type == NODE_BLOCK) {
         for (i = 0; i < node->block.count; i++) {
             scan_locals(node->block.statements[i]);
@@ -1722,6 +1867,47 @@ static void generate_x86_statement(ASTNode *node) {
             generate_x86_statement(node->block.statements[i]);
         }
         break;
+
+    case NODE_WHILE: {
+        int start_label = new_label();
+        int end_label = new_label();
+
+        emit(".L%d:", start_label);
+        generate_x86_expression(node->while_statement.condition, TYPE_I32);
+        emit("    test    eax, eax");
+        emit("    je      .L%d", end_label);
+
+        for (i = 0; i < node->while_statement.body->block.count; i++) {
+            generate_x86_statement(
+                node->while_statement.body->block.statements[i]);
+        }
+
+        emit("    jmp     .L%d", start_label);
+        emit(".L%d:", end_label);
+        break;
+    }
+
+    case NODE_FOR: {
+        int start_label = new_label();
+        int end_label = new_label();
+
+        generate_x86_statement(node->for_statement.initializer);
+
+        emit(".L%d:", start_label);
+        generate_x86_expression(node->for_statement.condition, TYPE_I32);
+        emit("    test    eax, eax");
+        emit("    je      .L%d", end_label);
+
+        for (i = 0; i < node->for_statement.body->block.count; i++) {
+            generate_x86_statement(
+                node->for_statement.body->block.statements[i]);
+        }
+
+        generate_x86_statement(node->for_statement.update);
+        emit("    jmp     .L%d", start_label);
+        emit(".L%d:", end_label);
+        break;
+    }
 
     default:
         error("unexpected statement type");
@@ -2146,6 +2332,47 @@ static void generate_arm_statement(ASTNode *node) {
             generate_arm_statement(node->block.statements[i]);
         }
         break;
+
+    case NODE_WHILE: {
+        int start_label = new_label();
+        int end_label = new_label();
+
+        emit(".L%d:", start_label);
+        generate_arm_expression(node->while_statement.condition, TYPE_I32);
+        emit("    cmp     w0, #0");
+        emit("    b.eq    .L%d", end_label);
+
+        for (i = 0; i < node->while_statement.body->block.count; i++) {
+            generate_arm_statement(
+                node->while_statement.body->block.statements[i]);
+        }
+
+        emit("    b       .L%d", start_label);
+        emit(".L%d:", end_label);
+        break;
+    }
+
+    case NODE_FOR: {
+        int start_label = new_label();
+        int end_label = new_label();
+
+        generate_arm_statement(node->for_statement.initializer);
+
+        emit(".L%d:", start_label);
+        generate_arm_expression(node->for_statement.condition, TYPE_I32);
+        emit("    cmp     w0, #0");
+        emit("    b.eq    .L%d", end_label);
+
+        for (i = 0; i < node->for_statement.body->block.count; i++) {
+            generate_arm_statement(
+                node->for_statement.body->block.statements[i]);
+        }
+
+        generate_arm_statement(node->for_statement.update);
+        emit("    b       .L%d", start_label);
+        emit(".L%d:", end_label);
+        break;
+    }
 
     default:
         error("unexpected statement type");

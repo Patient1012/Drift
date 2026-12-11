@@ -1,0 +1,634 @@
+#ifndef DRIFT_H
+#define DRIFT_H
+
+/*
+ * drift.h - shared types, declarations, and forward declarations for the
+ * Drift compiler.
+ *
+ * The compiler was previously a single monolithic file (drift.c). It has been
+ * split into modules:
+ *
+ *   lexer.c      turns source text into tokens
+ *   parser.c     turns tokens into an AST (including while/for loops)
+ *   codegen.c    shared helpers: labels, locals, frame, type inference
+ *   x86.c        x86-64 backend (including while/for codegen)
+ *   arm.c        ARM64 backend (including while/for codegen)
+ *   driver.c     file reading, CLI parsing, main()
+ *
+ * This header holds everything the modules need to share: token types, the
+ * AST node type, the Type enum, global compiler state, and function
+ * declarations that cross module boundaries.
+ */
+
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+
+/* ================================================================
+ * LIMITS
+ * ================================================================ */
+
+/* Upper bounds on program sizes. Raising these requires recompilation. */
+#define MAX_NAME 64
+#define MAX_FUNCTIONS 64
+#define MAX_PARAMETERS 8
+#define MAX_ARGUMENTS 8
+#define MAX_STATEMENTS 128
+#define MAX_LOCALS 128
+#define MAX_FLOAT_LITERALS 128
+#define STACK_ALIGNMENT 16
+
+/* ================================================================
+ * TOKENS
+ * ================================================================ */
+
+/*
+ * TokenType enumerates every token the lexer can produce.
+ *
+ * Type keywords (TOK_I8 ... TOK_STR) can start a declaration. Control-flow
+ * keywords include TOK_IF, TOK_ELSE, TOK_WHILE, TOK_FOR (the two loop
+ * keywords added for this feature), TOK_RETURN, and the boolean literals.
+ */
+typedef enum {
+    /* types */
+    TOK_I8,
+    TOK_I16,
+    TOK_I32,
+    TOK_I64,
+    TOK_F32,
+    TOK_F64,
+    TOK_STR,
+    TOK_CHAR,
+
+    /* keywords */
+    TOK_IF,
+    TOK_ELSE,
+    TOK_WHILE,   /* while (cond) { ... } */
+    TOK_FOR,     /* for (init; cond; update) { ... } */
+    TOK_RETURN,
+    TOK_BOOL,
+    TOK_TRUE,
+    TOK_FALSE,
+
+    /* literals */
+    TOK_IDENT,   /* ordinary identifier / variable name */
+    TOK_NUM,     /* integer literal */
+    TOK_FNUM,    /* floating-point literal */
+    TOK_CHARLIT, /* character literal */
+
+    /* arithmetic */
+    TOK_PLUS,
+    TOK_MINUS,
+    TOK_STAR,
+    TOK_SLASH,
+
+    /* comparison */
+    TOK_LT,
+    TOK_GT,
+    TOK_EQ,
+    TOK_NEQ,
+
+    /* punctuation */
+    TOK_ASSIGN,
+    TOK_LPAREN,
+    TOK_RPAREN,
+    TOK_LBRACE,
+    TOK_RBRACE,
+    TOK_SEMI,
+    TOK_COMMA,
+
+    TOK_EOF
+} TokenType;
+
+/*
+ * A token is the smallest meaningful piece of source text. `name` holds the
+ * source spelling (useful in error messages); `value` / `double_value` hold
+ * the decoded literal; `line` is the source line for diagnostics.
+ */
+typedef struct {
+    TokenType type;
+    char name[MAX_NAME];
+    int value;
+    double double_value;
+    int line;
+} Token;
+
+/* Return a human-readable spelling of a token type (for error messages). */
+extern const char *token_type_name(TokenType type);
+
+/*
+ * Require the current token to be of a given type, then advance. Defined in
+ * lexer.c.
+ */
+extern void expect(TokenType type);
+
+/* Save / restore lexer state (used for one-token lookahead in the parser). */
+typedef struct {
+    int position;
+    int line;
+    Token token;
+} LexerState;
+
+extern LexerState save_lexer(void);
+extern void restore_lexer(LexerState state);
+
+/* ================================================================
+ * TYPES
+ * ================================================================ */
+
+/*
+ * The types Drift can store and pass around. i16 and char are signed: they
+ * are sign-extended when loaded and truncated when stored, while arithmetic
+ * is performed at 32 bits. f64 uses 8-byte slots and IEEE double.
+ */
+typedef enum {
+    TYPE_I8,
+    TYPE_I16,
+    TYPE_I32,
+    TYPE_CHAR,
+    TYPE_BOOL,
+    TYPE_F64
+} Type;
+
+extern int is_float_type(Type type);
+extern int type_size(Type type);
+extern const char *type_name(Type type);
+
+/*
+ * Read a type keyword from the current token and advance past it. Defined in
+ * parser.c.
+ */
+extern Type parse_type(void);
+
+/*
+ * Return true when the token is one of the type keywords that can start a
+ * declaration. Used by the for-loop parser to decide whether the initializer
+ * is typed (`for (i32 i = 0; ...)`) or untyped (`for (i = 0; ...)`).
+ */
+extern int is_type_token(TokenType type);
+
+/* ================================================================
+ * ABSTRACT SYNTAX TREE
+ * ================================================================ */
+
+/*
+ * Every node has exactly one NodeType, which tells the rest of the compiler
+ * which member of the union below is valid.
+ */
+typedef enum {
+    NODE_PROGRAM,               /* the whole file: a list of functions */
+    NODE_FUNCTION,              /* i32 name(params) { body } */
+    NODE_BLOCK,                 /* { statements... } */
+    NODE_RETURN,                /* return expression; */
+    NODE_IF,                    /* if (condition) { ... } else { ... } */
+    NODE_WHILE,                 /* while (condition) { ... }   (new) */
+    NODE_FOR,                   /* for (init; cond; update) { ... } (new) */
+    NODE_VAR_DECL,              /* i32 name = expression; */
+    NODE_ASSIGN,                /* name = expression; */
+    NODE_BINARY,                /* left op right */
+    NODE_CALL,                  /* name(arguments...) */
+    NODE_NUMBER,                /* an integer or character literal */
+    NODE_FNUMBER,               /* a floating-point literal */
+    NODE_IDENTIFIER,            /* a variable name */
+    NODE_EXPRESSION_STATEMENT   /* expression; */
+} NodeType;
+
+struct ASTNode;
+
+/*
+ * Forward declaration so the union can reference ASTNode pointers.
+ */
+struct ASTNode {
+    NodeType type;
+    int line;                   /* source line, used in error messages */
+
+    union {
+        /* NODE_PROGRAM */
+        struct {
+            struct ASTNode **functions;
+            int count;
+        } program;
+
+        /* NODE_FUNCTION */
+        struct {
+            char name[MAX_NAME];
+            char parameters[MAX_PARAMETERS][MAX_NAME];
+            Type parameter_types[MAX_PARAMETERS];
+            Type return_type;
+            int parameter_count;
+            struct ASTNode *body;
+        } function;
+
+        /* NODE_BLOCK */
+        struct {
+            struct ASTNode **statements;
+            int count;
+        } block;
+
+        /* NODE_RETURN */
+        struct {
+            struct ASTNode *expression;
+        } return_statement;
+
+        /* NODE_IF */
+        struct {
+            struct ASTNode *condition;
+            struct ASTNode *then_body;
+            struct ASTNode *else_body;
+        } if_statement;
+
+        /* NODE_WHILE
+         * `condition` is evaluated before each iteration; `body` is a
+         * NODE_BLOCK that runs while the condition is true.
+         */
+        struct {
+            struct ASTNode *condition;
+            struct ASTNode *body;
+        } while_statement;
+
+        /* NODE_FOR
+         * `initializer` is a NODE_VAR_DECL declaring the loop counter. The
+         * type is optional: `for (i = 0; ...)` defaults to i32, while
+         * `for (i32 i = 0; ...)` uses the written type.
+         * `condition` and `update` are expressions; `body` is a NODE_BLOCK.
+         */
+        struct {
+            struct ASTNode *initializer;
+            struct ASTNode *condition;
+            struct ASTNode *update;
+            struct ASTNode *body;
+        } for_statement;
+
+        /* NODE_VAR_DECL */
+        struct {
+            char name[MAX_NAME];
+            Type type;
+            struct ASTNode *initializer;
+        } var_decl;
+
+        /* NODE_ASSIGN */
+        struct {
+            char name[MAX_NAME];
+            struct ASTNode *expression;
+        } assign;
+
+        /* NODE_BINARY */
+        struct {
+            TokenType op;
+            struct ASTNode *left;
+            struct ASTNode *right;
+        } binary;
+
+        /* NODE_CALL */
+        struct {
+            char name[MAX_NAME];
+            struct ASTNode **arguments;
+            int argument_count;
+        } call;
+
+        /* NODE_NUMBER */
+        struct {
+            int value;
+        } number;
+
+        /* NODE_FNUMBER */
+        struct {
+            double value;
+        } float_number;
+
+        /* NODE_IDENTIFIER */
+        struct {
+            char name[MAX_NAME];
+        } identifier;
+
+        /* NODE_EXPRESSION_STATEMENT */
+        struct {
+            struct ASTNode *expression;
+        } expression_statement;
+    };
+};
+
+/* Create an empty node of the given type (defined in parser.c). */
+extern struct ASTNode *new_node(NodeType type);
+
+/* ================================================================
+ * GLOBAL COMPILER STATE
+ * ================================================================ */
+
+/* The whole source file is read into memory once. */
+extern const char *source;
+extern int source_position;
+extern int current_line;
+
+/* The token the parser is currently looking at. */
+extern Token token;
+
+/* Used to make unique .L0, .L1, ... labels. */
+extern int next_label_id;
+
+/* ================================================================
+ * TARGET AND PLATFORM MODEL
+ * ================================================================ */
+
+/*
+ * The instruction-set architecture the compiler emits code for. This is a
+ * code-generation concern and is deliberately separate from the host
+ * operating system and the object-file format.
+ */
+typedef enum {
+    TARGET_X86_64,
+    TARGET_ARM64,
+    TARGET_UNKNOWN
+} Target;
+
+/* Operating systems Drift knows how to target. */
+typedef enum {
+    DRIFT_OS_LINUX,
+    DRIFT_OS_MACOS,
+    DRIFT_OS_WINDOWS,
+    DRIFT_OS_UNKNOWN
+} DriftOS;
+
+/* Object formats Drift knows how to produce through the system toolchain. */
+typedef enum {
+    DRIFT_FORMAT_ELF,
+    DRIFT_FORMAT_MACHO,
+    DRIFT_FORMAT_COFF,
+    DRIFT_FORMAT_UNKNOWN
+} DriftObjectFormat;
+
+/* The tool used to assemble or link. */
+typedef enum {
+    TOOL_KIND_GNU_AS,      /* GNU as (ELF) */
+    TOOL_KIND_DRIVER,      /* clang/cc/gcc compiler driver */
+    TOOL_KIND_UNKNOWN
+} ToolKind;
+
+/* Target state shared with the code generators. */
+extern DriftOS target_os;
+extern Target target_arch;
+extern DriftObjectFormat target_object_format;
+extern int target_is_macos;
+extern int target_is_windows;
+extern int target_is_elf;
+
+/* Where generated assembly is written (stdout by default). */
+extern FILE *output;
+
+/* Source path used in diagnostics (may be NULL). */
+extern const char *source_path;
+
+/* Optional cleanup hook run when a fatal compiler error exits. */
+extern void (*fatal_cleanup)(void);
+
+/* The whole parsed program, used to look up function signatures at calls. */
+extern struct ASTNode *program_root;
+
+/* Emit the read-only data section directive for the selected object format. */
+extern void emit_readonly_data_section(void);
+
+/* Emit directives that should only appear in ELF output. */
+extern void emit_elf_notes(void);
+
+/* One local variable in the current function. */
+typedef struct Local {
+    char name[MAX_NAME];
+    Type type;
+    int offset;
+} Local;
+
+extern Local locals[MAX_LOCALS];
+extern int local_count;         /* how many locals are currently registered */
+extern int frame_size;          /* bytes needed for locals, before alignment */
+
+/* Floating-point literals are pooled and emitted into the data section. */
+extern double float_literals[MAX_FLOAT_LITERALS];
+extern int float_literal_count;
+
+/* ================================================================
+ * ERRORS AND MEMORY
+ * ================================================================ */
+
+/* Report a fatal error at the current line and exit. */
+extern void error(const char *format, ...);
+
+/* Report a fatal error at a specific source line and exit. */
+extern void error_at(int line, const char *format, ...);
+
+/* Allocate zeroed memory, exiting on failure. */
+extern void *allocate(size_t size);
+
+/* Add a float literal to the pool, returning its index. */
+extern int add_float_literal(double value);
+
+/* Return a label name (.Lfloat0, .Lfloat1, ...) for a pooled float. */
+extern const char *float_label(int index);
+
+/* ================================================================
+ * LEXER
+ * ================================================================ */
+
+/* Skip whitespace and comments, counting newlines for diagnostics. */
+extern void skip_whitespace(void);
+
+/* Read the next token from source into the global `token`. */
+extern void next_token(void);
+
+/* ================================================================
+ * PARSER
+ * ================================================================ */
+
+/* Parse the whole program (a list of functions until EOF). */
+extern struct ASTNode *parse_program(void);
+
+/* ================================================================
+ * SHARED CODE-GENERATION HELPERS
+ * ================================================================ */
+
+/* Print one line of assembly to `output`. */
+extern void emit(const char *format, ...);
+
+/* Produce a unique label id (.L0, .L1, ...). */
+extern int new_label(void);
+
+/* macOS expects an underscore in front of C symbol names. */
+extern const char *platform_symbol(const char *name);
+
+/* Look up a variable name in the current function's symbol table. */
+extern Local *find_local(const char *name);
+
+/*
+ * Give a local variable the next stack slot and return its entry.
+ * i32/i16 and char each use a 4-byte slot; f64 uses an 8-byte slot.
+ */
+extern Local *add_local(const char *name, Type type);
+
+/* Find a function declaration so its signature can be used at call sites. */
+extern struct ASTNode *find_function(const char *name);
+
+/* Return true when the token is a comparison operator. */
+extern int is_comparison_op(TokenType op);
+
+/* Work out whether an expression produces a floating-point value. */
+extern Type infer_type(struct ASTNode *node);
+
+/* A binary operation uses doubles when either operand is a double. */
+extern Type binary_operand_type(struct ASTNode *node);
+
+/* The declared type of the n-th argument of a call, or i32 if unknown. */
+extern Type call_argument_type(struct ASTNode *call, int index);
+
+/*
+ * Walk a function body and register every local variable before codegen.
+ * Handles blocks, if/else, while, and for bodies.
+ */
+extern void scan_locals(struct ASTNode *node);
+
+/*
+ * Work out how much stack space a function needs. Scans the body once to
+ * reserve space for every local, then resets so codegen rebuilds in order.
+ */
+extern int prepare_frame(struct ASTNode *function);
+
+/* ================================================================
+ * x86-64 CODE GENERATOR
+ * ================================================================ */
+
+/* Emit a complete x86-64 program (called from driver.c). */
+extern void generate_x86_program(struct ASTNode *program);
+
+/* ================================================================
+ * ARM64 CODE GENERATOR
+ * ================================================================ */
+
+/* Emit a complete ARM64 program (called from driver.c). */
+extern void generate_arm_program(struct ASTNode *program);
+
+/* ================================================================
+ * PLATFORM AND PROCESS EXECUTION
+ * ================================================================ */
+
+#define DRIFT_MAX_PATH 1024
+#define DRIFT_MAX_MESSAGE 4096
+#define DRIFT_MAX_PROBLEMS 8
+
+/* Result of running an external process with captured output. */
+typedef struct {
+    char *data;          /* combined stdout/stderr, NUL-terminated */
+    size_t length;
+    int exit_code;
+    int started;
+} ProcessResult;
+
+DriftOS platform_host_os(void);
+Target platform_host_arch(void);
+const char *platform_os_name(DriftOS os);
+const char *platform_arch_name(Target arch);
+const char *platform_exe_suffix(DriftOS os);
+const char *platform_object_suffix(DriftObjectFormat format);
+const char *platform_path_separator(void);
+int platform_is_executable(const char *path);
+int platform_find_executable(const char *name, char *out, size_t out_size);
+int platform_run_capture(const char *const argv[], ProcessResult *result);
+int platform_run_inherit(const char *const argv[], int *exit_code,
+                         char *error, size_t error_size);
+void platform_free_process(ProcessResult *result);
+int platform_file_exists(const char *path);
+int platform_mkdir_p(const char *path);
+int platform_remove_tree(const char *path);
+int platform_path_join(char *out, size_t out_size,
+                       const char *directory, const char *name);
+void platform_path_dirname(const char *path, char *out, size_t out_size);
+void platform_path_stem(const char *path, char *out, size_t out_size);
+const char *platform_path_basename(const char *path);
+int platform_path_is_absolute(const char *path);
+int platform_make_temp_dir(char *out, size_t out_size, const char *prefix);
+
+/* ================================================================
+ * TOOLCHAIN AND CONFIGURATION
+ * ================================================================ */
+
+#define DRIFT_VERSION "0.3.0"
+#define DRIFT_CONFIG_FILE "drift.toml"
+
+typedef struct {
+    DriftOS target_os;
+    Target target_arch;
+    char assembler[DRIFT_MAX_PATH];
+    char linker[DRIFT_MAX_PATH];
+    char build_dir[DRIFT_MAX_PATH];
+    char output_name[DRIFT_MAX_PATH];
+    int keep_intermediates;
+    int debug;
+    int has_target_os;
+    int has_target_arch;
+    int has_assembler;
+    int has_linker;
+    int has_build_dir;
+    int has_output_name;
+    int has_keep_intermediates;
+    int has_debug;
+} DriftConfig;
+
+typedef struct {
+    DriftOS host_os;
+    Target host_arch;
+    DriftOS target_os;
+    Target target_arch;
+    DriftObjectFormat object_format;
+    ToolKind assembler_kind;
+    ToolKind linker_kind;
+    char assembler[DRIFT_MAX_PATH];        /* configured name or path */
+    char linker[DRIFT_MAX_PATH];
+    char assembler_path[DRIFT_MAX_PATH];   /* resolved executable */
+    char linker_path[DRIFT_MAX_PATH];
+    char assembler_version[256];
+    char linker_version[256];
+    int assembler_found;
+    int linker_found;
+    int cross_compiling;
+    int debug;
+} Toolchain;
+
+void config_init(DriftConfig *config);
+int config_load(DriftConfig *config, const char *path,
+                char *error, size_t error_size);
+int config_apply_environment(DriftConfig *config,
+                             char *error, size_t error_size);
+int config_parse_os(const char *name, DriftOS *os);
+int config_parse_arch(const char *name, Target *arch);
+int config_parse_bool(const char *text, int *value);
+int toolchain_resolve(Toolchain *toolchain, const DriftConfig *config,
+                      char *error, size_t error_size);
+void toolchain_print_selection(const Toolchain *toolchain, FILE *stream);
+void toolchain_print_report(const Toolchain *toolchain,
+                            const DriftConfig *config,
+                            const char *config_path,
+                            char problems[][256], int problem_count,
+                            FILE *stream);
+int toolchain_assemble(const Toolchain *toolchain,
+                       const char *assembly_path, const char *object_path,
+                       ProcessResult *result,
+                       char *error, size_t error_size);
+int toolchain_link(const Toolchain *toolchain,
+                   const char *object_path, const char *executable_path,
+                   ProcessResult *result,
+                   char *error, size_t error_size);
+const char *toolchain_target_triple(const Toolchain *toolchain);
+
+/* ================================================================
+ * DRIVER
+ * ================================================================ */
+
+/* Read the whole file into a NUL-terminated buffer. */
+extern char *read_file(const char *path);
+
+/* Print usage to stderr. */
+extern void print_usage(void);
+
+/* The entry point (defined in driver.c). */
+extern int drift_main(int argc, char **argv);
+
+#endif /* DRIFT_H */

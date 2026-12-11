@@ -1,0 +1,289 @@
+/*
+ * codegen.c - shared code-generation helpers used by both backends.
+ *
+ * This module holds:
+ *   - emit() / new_label() / platform_symbol()  (output & label helpers)
+ *   - find_local() / add_local()                (per-function symbol table)
+ *   - find_function()                           (function signature lookup)
+ *   - is_comparison_op(), infer_type(), ...     (lightweight type inference)
+ *   - scan_locals()                             (reserve stack slots for locals)
+ *   - prepare_frame()                           (compute frame size per function)
+ *
+ * Part of the Drift compiler, split out of the original monolithic drift.c.
+ * See drift.h for the shared declarations.
+ *
+ * --- Changes for while/for loops ---
+ *
+ * scan_locals() now descends into NODE_WHILE and NODE_FOR bodies so that
+ * variables declared inside loops get stack slots. For NODE_FOR it also
+ * visits the initializer (the loop counter declaration).
+ */
+
+#include "drift.h"
+#include <string.h>
+
+/* ================================================================
+ * GLOBAL STATE (definitions)
+ * ================================================================ */
+
+int next_label_id;       /* used to make unique .L0, .L1, ... labels */
+DriftOS target_os = DRIFT_OS_LINUX;
+Target target_arch = TARGET_X86_64;
+DriftObjectFormat target_object_format = DRIFT_FORMAT_ELF;
+int target_is_macos;     /* changes whether symbols get a "_" prefix */
+int target_is_windows;
+int target_is_elf = 1;
+FILE *output;            /* where generated assembly is written */
+
+const char *source_path;        /* used in diagnostics */
+void (*fatal_cleanup)(void);    /* optional temp-file cleanup on error */
+
+struct ASTNode *program_root;   /* the whole parsed program */
+
+Local locals[MAX_LOCALS];
+int local_count;         /* how many locals are currently registered */
+int frame_size;          /* bytes needed for locals, before alignment */
+
+/* ================================================================
+ * OUTPUT AND LABEL HELPERS
+ * ================================================================ */
+
+/*
+ * Print one line of assembly. The variadic arguments are forwarded to
+ * vfprintf, which is why vfprintf is needed here.
+ */
+void emit(const char *format, ...) {
+    va_list arguments;
+    va_start(arguments, format);
+    vfprintf(output, format, arguments);
+    va_end(arguments);
+    fputc('\n', output);
+}
+
+int new_label(void) {
+    return next_label_id++;
+}
+
+/* macOS expects an underscore in front of C symbol names. */
+const char *platform_symbol(const char *name) {
+    static char buffer[128];
+    if (!target_is_macos) {
+        return name;
+    }
+    snprintf(buffer, sizeof(buffer), "_%s", name);
+    return buffer;
+}
+
+/*
+ * Read-only data lives in different sections depending on the object format.
+ * Keeping this here avoids sprinkling platform tests through both backends.
+ */
+void emit_readonly_data_section(void) {
+    switch (target_object_format) {
+    case DRIFT_FORMAT_MACHO:
+        emit("    .section __TEXT,__const");
+        break;
+    case DRIFT_FORMAT_COFF:
+        emit("    .section .rdata,\"dr\"");
+        break;
+    case DRIFT_FORMAT_ELF:
+    default:
+        emit("    .section .rodata");
+        break;
+    }
+}
+
+/* The GNU-stack note is meaningful only in ELF object files. */
+void emit_elf_notes(void) {
+    if (target_object_format == DRIFT_FORMAT_ELF) {
+        emit("");
+        emit("    .section .note.GNU-stack,\"\",@progbits");
+    }
+}
+
+/* ================================================================
+ * SYMBOL TABLE
+ * ================================================================ */
+
+/*
+ * Look up a variable name in the current function's symbol table. Returns
+ * the whole entry (its type and stack offset), or NULL.
+ */
+struct Local *find_local(const char *name) {
+    int i;
+    for (i = 0; i < local_count; i++) {
+        if (strcmp(locals[i].name, name) == 0) {
+            return &locals[i];
+        }
+    }
+    return NULL;
+}
+
+/*
+ * Give a local variable the next slot on the stack and return its entry.
+ * i32, i16 and char each use a 4-byte slot; f64 uses an 8-byte slot aligned
+ * to 8 bytes. The total frame is aligned to 16 bytes later.
+ */
+struct Local *add_local(const char *name, Type type) {
+    int size = type_size(type);
+
+    if (local_count >= MAX_LOCALS) {
+        error("too many local variables");
+    }
+
+    frame_size = (frame_size + size - 1) & ~(size - 1);
+    frame_size += size;
+    strcpy(locals[local_count].name, name);
+    locals[local_count].type = type;
+    locals[local_count].offset = frame_size;
+    local_count++;
+    return &locals[local_count - 1];
+}
+
+/* Find a function declaration so its signature can be used at call sites. */
+struct ASTNode *find_function(const char *name) {
+    int i;
+
+    if (!program_root) {
+        return NULL;
+    }
+
+    for (i = 0; i < program_root->program.count; i++) {
+        struct ASTNode *function = program_root->program.functions[i];
+        if (strcmp(function->function.name, name) == 0) {
+            return function;
+        }
+    }
+    return NULL;
+}
+
+/* ================================================================
+ * LIGHTWEIGHT TYPE INFERENCE
+ * ================================================================ */
+
+int is_comparison_op(TokenType op) {
+    return op == TOK_LT || op == TOK_GT || op == TOK_EQ || op == TOK_NEQ;
+}
+
+/*
+ * Work out whether an expression produces a floating-point value. There is
+ * no full type checker here; this handles literals, locals, calls and the
+ * arithmetic/comparison combinations the backends need.
+ */
+Type infer_type(struct ASTNode *node) {
+    struct Local *local;
+    struct ASTNode *function;
+
+    switch (node->type) {
+    case NODE_FNUMBER:
+        return TYPE_F64;
+    case NODE_NUMBER:
+        return TYPE_I32;
+    case NODE_IDENTIFIER:
+        local = find_local(node->identifier.name);
+        return local ? local->type : TYPE_I32;
+    case NODE_CALL:
+        function = find_function(node->call.name);
+        return function ? function->function.return_type : TYPE_I32;
+    case NODE_BINARY:
+        if (is_comparison_op(node->binary.op)) {
+            return TYPE_I32;
+        }
+        return binary_operand_type(node);
+    default:
+        return TYPE_I32;
+    }
+}
+
+/* A binary operation uses doubles when either operand is a double. */
+Type binary_operand_type(struct ASTNode *node) {
+    Type left = infer_type(node->binary.left);
+    Type right = infer_type(node->binary.right);
+
+    if (is_float_type(left) || is_float_type(right)) {
+        return TYPE_F64;
+    }
+    return TYPE_I32;
+}
+
+/* The declared type of the n-th argument of a call, or i32 if unknown. */
+Type call_argument_type(struct ASTNode *call, int index) {
+    struct ASTNode *function = find_function(call->call.name);
+
+    if (!function || index >= function->function.parameter_count) {
+        return TYPE_I32;
+    }
+    return function->function.parameter_types[index];
+}
+
+/* ================================================================
+ * LOCAL SCANNING (frame layout)
+ * ================================================================ */
+
+/*
+ * Walk a function body and count every local variable before generating any
+ * code.
+ *
+ * This is a small tree traversal. It looks inside blocks, if/else branches,
+ * while bodies, and for bodies, because those are the places a declaration
+ * can appear.
+ */
+void scan_locals(struct ASTNode *node) {
+    int i;
+
+    if (!node) {
+        return;
+    }
+
+    if (node->type == NODE_VAR_DECL) {
+        add_local(node->var_decl.name, node->var_decl.type);
+    } else if (node->type == NODE_IF) {
+        scan_locals(node->if_statement.then_body);
+        scan_locals(node->if_statement.else_body);
+    } else if (node->type == NODE_WHILE) {
+        scan_locals(node->while_statement.body);
+    } else if (node->type == NODE_FOR) {
+        scan_locals(node->for_statement.initializer);
+        scan_locals(node->for_statement.body);
+    } else if (node->type == NODE_BLOCK) {
+        for (i = 0; i < node->block.count; i++) {
+            scan_locals(node->block.statements[i]);
+        }
+    }
+}
+
+/*
+ * Work out how much stack space a function needs.
+ *
+ * We scan the body once to reserve space for every local, then reset the
+ * symbol table so the code generator can build it again in the same order.
+ *
+ * The stack pointer must stay 16-byte aligned, so the size is rounded up:
+ * 12 bytes becomes 16, 20 bytes becomes 32, and so on.
+ */
+int prepare_frame(struct ASTNode *function) {
+    int i;
+    int aligned_size;
+
+    local_count = 0;
+    frame_size = 0;
+
+    for (i = 0; i < function->function.parameter_count; i++) {
+        add_local(function->function.parameters[i],
+                  function->function.parameter_types[i]);
+    }
+
+    scan_locals(function->function.body);
+    aligned_size =
+        (frame_size + STACK_ALIGNMENT - 1) & ~(STACK_ALIGNMENT - 1);
+
+    local_count = 0;
+    frame_size = 0;
+
+    for (i = 0; i < function->function.parameter_count; i++) {
+        add_local(function->function.parameters[i],
+                  function->function.parameter_types[i]);
+    }
+
+    return aligned_size;
+}

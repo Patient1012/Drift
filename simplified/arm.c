@@ -1,0 +1,507 @@
+/*
+ * arm.c - ARM64 code generator (AAPCS64).
+ *
+ * Integer results live in w0; double results live in d0. x29 is the frame
+ * pointer and x30 is the link register.
+ *
+ * Part of the Drift compiler, split out of the original monolithic drift.c.
+ * See drift.h for the shared declarations.
+ *
+ * --- Changes for while/for loops ---
+ *
+ * generate_arm_statement() now handles NODE_WHILE and NODE_FOR:
+ *
+ *   while:
+ *     .Lstart:
+ *       <condition>          ; cmp w0, #0
+ *       b.eq    .Lend
+ *       <body>
+ *       b       .Lstart
+ *     .Lend:
+ *
+ *   for:
+ *     <initializer>          ; emitted once before the loop
+ *     .Lstart:
+ *       <condition>          ; cmp w0, #0
+ *       b.eq    .Lend
+ *       <body>
+ *       <update>             ; i = i + 1
+ *       b       .Lstart
+ *     .Lend:
+ */
+
+#include "drift.h"
+#include <string.h>
+
+/* The return type of the function currently being emitted. */
+static Type current_return_type;
+
+/* Forward declarations (mutually recursive expression/statement). */
+static void generate_arm_expression(struct ASTNode *node, Type wanted);
+static void generate_arm_statement(struct ASTNode *node);
+
+/* Integer results live in w0; double results live in d0. */
+static void emit_arm_convert_result(int result_is_float, Type wanted) {
+    if (result_is_float == is_float_type(wanted)) {
+        return;
+    }
+
+    if (is_float_type(wanted)) {
+        emit("    scvtf   d0, w0");
+    } else {
+        emit("    fcvtzs  w0, d0");
+    }
+}
+
+/* Load a local into w0 (or d0 for f64), sign-extending narrow types. */
+static void emit_arm_load_local(struct Local *local, Type wanted) {
+    switch (local->type) {
+    case TYPE_F64:
+        emit("    ldr     d0, [x29, #-%d]", local->offset);
+        break;
+    case TYPE_I16:
+        emit("    ldrsh   w0, [x29, #-%d]", local->offset);
+        break;
+    case TYPE_CHAR:
+        emit("    ldrsb   w0, [x29, #-%d]", local->offset);
+        break;
+    default:
+        emit("    ldr     w0, [x29, #-%d]", local->offset);
+        break;
+    }
+
+    emit_arm_convert_result(local->type == TYPE_F64, wanted);
+}
+
+/* Store the low bits of w0/d0 according to the variable's type. */
+static void emit_arm_store_local(struct Local *local) {
+    switch (local->type) {
+    case TYPE_F64:
+        emit("    str     d0, [x29, #-%d]", local->offset);
+        break;
+    case TYPE_I16:
+        emit("    strh    w0, [x29, #-%d]", local->offset);
+        break;
+    case TYPE_CHAR:
+        emit("    strb    w0, [x29, #-%d]", local->offset);
+        break;
+    default:
+        emit("    str     w0, [x29, #-%d]", local->offset);
+        break;
+    }
+}
+
+/*
+ * ARM64 double comparisons. Two extra comparisons detect NaN operands so
+ * that `x == x` is false and `x != x` is true, matching the x86 backend.
+ */
+static void emit_arm_float_compare(TokenType op) {
+    emit("    fcmp    d0, d0");
+    emit("    cset    w2, eq");
+    emit("    fcmp    d1, d1");
+    emit("    cset    w3, eq");
+    emit("    and     w2, w2, w3");     /* 1 when neither operand is NaN */
+    emit("    fcmp    d0, d1");
+
+    switch (op) {
+    case TOK_LT:
+        emit("    cset    w0, mi");
+        break;
+    case TOK_GT:
+        emit("    cset    w0, gt");
+        break;
+    case TOK_EQ:
+        emit("    cset    w0, eq");
+        emit("    and     w0, w0, w2");
+        break;
+    case TOK_NEQ:
+        emit("    cset    w0, ne");
+        emit("    eor     w3, w2, #1");
+        emit("    orr     w0, w0, w3");
+        break;
+    default:
+        error("unknown comparison operator");
+    }
+}
+
+/*
+ * ARM64 version of the expression generator. Integer results are left in
+ * w0, double results in d0. The tree walk mirrors the x86-64 backend.
+ */
+static void generate_arm_expression(struct ASTNode *node, Type wanted) {
+    switch (node->type) {
+    case NODE_NUMBER:
+        if (node->number.value >= 0 && node->number.value <= 65535) {
+            emit("    mov     w0, #%d", node->number.value);
+        } else {
+            emit("    mov     w0, #%d", node->number.value & 0xFFFF);
+            if (node->number.value >> 16) {
+                emit("    movk    w0, #%d, lsl #16",
+                     (node->number.value >> 16) & 0xFFFF);
+            }
+        }
+        emit_arm_convert_result(0, wanted);
+        break;
+
+    case NODE_FNUMBER: {
+        /*
+         * Materialise the IEEE-754 bit pattern in x0 and move it to d0.
+         * This avoids a PC-relative literal load, whose relocation syntax
+         * differs between ELF, Mach-O, and COFF. The same instruction
+         * sequence therefore assembles for every AArch64 target.
+         */
+        uint64_t bits;
+        memcpy(&bits, &node->float_number.value, sizeof(bits));
+        emit("    movz    x0, #%u", (unsigned)(bits & 0xFFFFu));
+        emit("    movk    x0, #%u, lsl #16",
+             (unsigned)((bits >> 16) & 0xFFFFu));
+        emit("    movk    x0, #%u, lsl #32",
+             (unsigned)((bits >> 32) & 0xFFFFu));
+        emit("    movk    x0, #%u, lsl #48",
+             (unsigned)((bits >> 48) & 0xFFFFu));
+        emit("    fmov    d0, x0");
+        emit_arm_convert_result(1, wanted);
+        break;
+    }
+
+    case NODE_IDENTIFIER: {
+        struct Local *local = find_local(node->identifier.name);
+        if (!local) {
+            error_at(node->line, "undefined variable '%s'",
+                     node->identifier.name);
+        }
+        emit_arm_load_local(local, wanted);
+        break;
+    }
+
+    case NODE_BINARY: {
+        Type operand_type = binary_operand_type(node);
+        int operands_are_float = is_float_type(operand_type);
+        int result_is_float;
+
+        generate_arm_expression(node->binary.left, operand_type);
+        if (operands_are_float) {
+            emit("    str     d0, [sp, #-16]!");
+        } else {
+            emit("    str     w0, [sp, #-16]!");
+        }
+
+        generate_arm_expression(node->binary.right, operand_type);
+        if (operands_are_float) {
+            emit("    fmov    d1, d0");
+            emit("    ldr     d0, [sp], #16");
+        } else {
+            emit("    mov     w1, w0");
+            emit("    ldr     w0, [sp], #16");
+        }
+
+        if (is_comparison_op(node->binary.op)) {
+            if (operands_are_float) {
+                emit_arm_float_compare(node->binary.op);
+            } else {
+                emit("    cmp     w0, w1");
+                switch (node->binary.op) {
+                case TOK_LT: emit("    cset    w0, lt"); break;
+                case TOK_GT: emit("    cset    w0, gt"); break;
+                case TOK_EQ: emit("    cset    w0, eq"); break;
+                case TOK_NEQ: emit("    cset    w0, ne"); break;
+                default: error("unknown comparison operator");
+                }
+            }
+            result_is_float = 0;
+        } else {
+            switch (node->binary.op) {
+            case TOK_PLUS:
+                emit(operands_are_float ? "    fadd    d0, d0, d1"
+                                        : "    add     w0, w0, w1");
+                break;
+            case TOK_MINUS:
+                emit(operands_are_float ? "    fsub    d0, d0, d1"
+                                        : "    sub     w0, w0, w1");
+                break;
+            case TOK_STAR:
+                emit(operands_are_float ? "    fmul    d0, d0, d1"
+                                        : "    mul     w0, w0, w1");
+                break;
+            case TOK_SLASH:
+                emit(operands_are_float ? "    fdiv    d0, d0, d1"
+                                        : "    sdiv    w0, w0, w1");
+                break;
+            default:
+                error("unknown binary operator");
+            }
+            result_is_float = operands_are_float;
+        }
+
+        emit_arm_convert_result(result_is_float, wanted);
+        break;
+    }
+
+    case NODE_CALL: {
+        /*
+         * AAPCS64 uses separate register sequences for integers (w0-w7)
+         * and doubles (d0-d7). Save results on the stack in reverse order,
+         * then load them back in argument order.
+         */
+        struct ASTNode *function = find_function(node->call.name);
+        Type return_type =
+            function ? function->function.return_type : TYPE_I32;
+        int integer_index = 0;
+        int float_index = 0;
+        int i;
+
+        for (i = node->call.argument_count - 1; i >= 0; i--) {
+            Type argument_type = call_argument_type(node, i);
+            generate_arm_expression(node->call.arguments[i], argument_type);
+            emit(is_float_type(argument_type)
+                     ? "    str     d0, [sp, #-16]!"
+                     : "    str     w0, [sp, #-16]!");
+        }
+
+        for (i = 0; i < node->call.argument_count; i++) {
+            Type argument_type = call_argument_type(node, i);
+
+            if (is_float_type(argument_type)) {
+                if (float_index < 8) {
+                    emit("    ldr     d%d, [sp], #16", float_index++);
+                } else {
+                    emit("    add     sp, sp, #16");
+                }
+            } else {
+                if (integer_index < 8) {
+                    emit("    ldr     w%d, [sp], #16", integer_index++);
+                } else {
+                    emit("    add     sp, sp, #16");
+                }
+            }
+        }
+
+        emit("    bl      %s", platform_symbol(node->call.name));
+        emit_arm_convert_result(is_float_type(return_type), wanted);
+        break;
+    }
+
+    default:
+        error_at(node->line, "unexpected node in expression");
+    }
+}
+
+static void generate_arm_statement(struct ASTNode *node) {
+    int i;
+
+    switch (node->type) {
+    case NODE_RETURN:
+        generate_arm_expression(node->return_statement.expression,
+                                current_return_type);
+        if (current_return_type == TYPE_I16) {
+            emit("    sxth    w0, w0");
+        } else if (current_return_type == TYPE_CHAR) {
+            emit("    sxtb    w0, w0");
+        } else if (current_return_type == TYPE_F64) {
+            emit("    fcvtzs  w0, d0");
+        }
+        emit("    mov     sp, x29");
+        emit("    ldp     x29, x30, [sp], #16");
+        emit("    ret");
+        break;
+
+    case NODE_VAR_DECL: {
+        struct Local *local = add_local(node->var_decl.name, node->var_decl.type);
+        if (node->var_decl.initializer) {
+            generate_arm_expression(node->var_decl.initializer, local->type);
+            emit_arm_store_local(local);
+        }
+        break;
+    }
+
+    case NODE_ASSIGN: {
+        struct Local *local = find_local(node->assign.name);
+        if (!local) {
+            error_at(node->line, "undefined variable '%s'",
+                     node->assign.name);
+        }
+        generate_arm_expression(node->assign.expression, local->type);
+        emit_arm_store_local(local);
+        break;
+    }
+
+    case NODE_IF: {
+        int else_label = new_label();
+        int end_label = new_label();
+
+        generate_arm_expression(node->if_statement.condition, TYPE_I32);
+        emit("    cmp     w0, #0");
+        emit("    b.eq    .L%d",
+             node->if_statement.else_body ? else_label : end_label);
+
+        for (i = 0; i < node->if_statement.then_body->block.count; i++) {
+            generate_arm_statement(
+                node->if_statement.then_body->block.statements[i]);
+        }
+
+        if (node->if_statement.else_body) {
+            emit("    b       .L%d", end_label);
+            emit(".L%d:", else_label);
+
+            for (i = 0; i < node->if_statement.else_body->block.count; i++) {
+                generate_arm_statement(
+                    node->if_statement.else_body->block.statements[i]);
+            }
+        }
+
+        emit(".L%d:", end_label);
+        break;
+    }
+
+    /*
+     * --- while loop (ARM64) ---
+     *
+     * Same shape as x86-64: start label, test, exit label, body, branch back.
+     */
+    case NODE_WHILE: {
+        int start_label = new_label();
+        int end_label = new_label();
+
+        emit(".L%d:", start_label);
+        generate_arm_expression(node->while_statement.condition, TYPE_I32);
+        emit("    cmp     w0, #0");
+        emit("    b.eq    .L%d", end_label);
+
+        for (i = 0; i < node->while_statement.body->block.count; i++) {
+            generate_arm_statement(
+                node->while_statement.body->block.statements[i]);
+        }
+
+        emit("    b       .L%d", start_label);
+        emit(".L%d:", end_label);
+        break;
+    }
+
+    /*
+     * --- for loop (ARM64) ---
+     *
+     * Emit the initializer once, then: condition → body → update → branch back.
+     */
+    case NODE_FOR: {
+        int start_label = new_label();
+        int end_label = new_label();
+
+        generate_arm_statement(node->for_statement.initializer);
+
+        emit(".L%d:", start_label);
+        generate_arm_expression(node->for_statement.condition, TYPE_I32);
+        emit("    cmp     w0, #0");
+        emit("    b.eq    .L%d", end_label);
+
+        for (i = 0; i < node->for_statement.body->block.count; i++) {
+            generate_arm_statement(
+                node->for_statement.body->block.statements[i]);
+        }
+
+        generate_arm_statement(node->for_statement.update);
+        emit("    b       .L%d", start_label);
+        emit(".L%d:", end_label);
+        break;
+    }
+
+    case NODE_EXPRESSION_STATEMENT:
+        generate_arm_expression(node->expression_statement.expression,
+                                TYPE_I32);
+        break;
+
+    case NODE_BLOCK:
+        for (i = 0; i < node->block.count; i++) {
+            generate_arm_statement(node->block.statements[i]);
+        }
+        break;
+
+    default:
+        error_at(node->line, "unexpected statement type");
+    }
+}
+
+/*
+ * Emit a complete ARM64 function. x29 is the frame pointer and x30 is the
+ * link register (return address), so the prologue saves both.
+ */
+static void generate_arm_function(struct ASTNode *function) {
+    int total_frame = prepare_frame(function);
+    int integer_index = 0;
+    int float_index = 0;
+    int i;
+
+    current_return_type = function->function.return_type;
+
+    emit("");
+    emit("    .globl  %s", platform_symbol(function->function.name));
+    emit("%s:", platform_symbol(function->function.name));
+    emit("    stp     x29, x30, [sp, #-16]!");
+    emit("    mov     x29, sp");
+
+    if (total_frame > 0) {
+        emit("    sub     sp, sp, #%d", total_frame);
+    }
+
+    for (i = 0; i < function->function.parameter_count; i++) {
+        Type type = function->function.parameter_types[i];
+
+        if (is_float_type(type)) {
+            if (float_index < 8) {
+                emit("    str     d%d, [x29, #-%d]",
+                     float_index++, locals[i].offset);
+            }
+        } else if (integer_index < 8) {
+            switch (type) {
+            case TYPE_I16:
+                emit("    strh    w%d, [x29, #-%d]",
+                     integer_index, locals[i].offset);
+                break;
+            case TYPE_CHAR:
+                emit("    strb    w%d, [x29, #-%d]",
+                     integer_index, locals[i].offset);
+                break;
+            default:
+                emit("    str     w%d, [x29, #-%d]",
+                     integer_index, locals[i].offset);
+                break;
+            }
+            integer_index++;
+        }
+    }
+
+    for (i = 0; i < function->function.body->block.count; i++) {
+        generate_arm_statement(function->function.body->block.statements[i]);
+    }
+
+    /* Functions without a return statement return 0. */
+    emit("    mov     w0, #0");
+    if (is_float_type(current_return_type)) {
+        emit("    fmov    d0, xzr");
+    }
+    emit("    mov     sp, x29");
+    emit("    ldp     x29, x30, [sp], #16");
+    emit("    ret");
+}
+
+void generate_arm_program(struct ASTNode *program) {
+    int i;
+
+    float_literal_count = 0;
+    emit("    .text");
+
+    for (i = 0; i < program->program.count; i++) {
+        generate_arm_function(program->program.functions[i]);
+    }
+
+    if (float_literal_count > 0) {
+        emit("");
+        emit_readonly_data_section();
+        emit("    .p2align 3");
+        for (i = 0; i < float_literal_count; i++) {
+            emit("%s:", float_label(i));
+            emit("    .double %.17g", float_literals[i]);
+        }
+    }
+
+    emit_elf_notes();
+}
