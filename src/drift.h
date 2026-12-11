@@ -32,13 +32,17 @@
 
 /* Upper bounds on program sizes. Raising these requires recompilation. */
 #define MAX_NAME 64
-#define MAX_FUNCTIONS 64
-#define MAX_PARAMETERS 8
-#define MAX_ARGUMENTS 8
-#define MAX_STATEMENTS 128
-#define MAX_LOCALS 128
 #define MAX_FLOAT_LITERALS 128
+#define MAX_MODULES 64
+#define MAX_IMPORTS 16
 #define STACK_ALIGNMENT 16
+
+/* Initial capacities for dynamically grown arrays. */
+#define INITIAL_FUNCTION_CAPACITY 16
+#define INITIAL_PARAMETER_CAPACITY 8
+#define INITIAL_ARGUMENT_CAPACITY 8
+#define INITIAL_STATEMENT_CAPACITY 16
+#define INITIAL_LOCAL_CAPACITY 16
 
 /* ================================================================
  * TOKENS
@@ -68,6 +72,7 @@ typedef enum {
     TOK_WHILE,   /* while (cond) { ... } */
     TOK_FOR,     /* for (init; cond; update) { ... } */
     TOK_RETURN,
+    TOK_IMPORT,  /* import("module"); */
     TOK_BOOL,
     TOK_TRUE,
     TOK_FALSE,
@@ -78,6 +83,7 @@ typedef enum {
     TOK_FNUM,    /* 64-bit floating-point literal */
     TOK_FNUM32,  /* 32-bit floating-point literal (f/F suffix) */
     TOK_CHARLIT, /* character literal */
+    TOK_STRING,  /* string literal "..." */
 
     /* arithmetic */
     TOK_PLUS,
@@ -93,6 +99,7 @@ typedef enum {
 
     /* punctuation */
     TOK_ASSIGN,
+    TOK_DOT,     /* . namespace access: maths.sqrt */
     TOK_LPAREN,
     TOK_RPAREN,
     TOK_LBRACE,
@@ -110,7 +117,7 @@ typedef enum {
  */
 typedef struct {
     DriftTokenType type;
-    char name[MAX_NAME];
+    char *name;          /* dynamically allocated spelling */
     int value;
     double double_value;
     int line;
@@ -151,6 +158,7 @@ typedef enum {
     TYPE_I32,
     TYPE_CHAR,
     TYPE_BOOL,
+    TYPE_STR,
     TYPE_F32,
     TYPE_F64
 } Type;
@@ -181,19 +189,22 @@ extern int is_type_token(DriftTokenType type);
  * which member of the union below is valid.
  */
 typedef enum {
-    NODE_PROGRAM,               /* the whole file: a list of functions */
+    NODE_PROGRAM,               /* the whole file: functions and imports */
     NODE_FUNCTION,              /* i32 name(params) { body } */
     NODE_BLOCK,                 /* { statements... } */
     NODE_RETURN,                /* return expression; */
     NODE_IF,                    /* if (condition) { ... } else { ... } */
     NODE_WHILE,                 /* while (condition) { ... }   (new) */
     NODE_FOR,                   /* for (init; cond; update) { ... } (new) */
+    NODE_IMPORT,                /* import("module", ...); */
+    NODE_NAMESPACE_ACCESS,      /* namespace.identifier */
     NODE_VAR_DECL,              /* i32 name = expression; */
     NODE_ASSIGN,                /* name = expression; */
     NODE_BINARY,                /* left op right */
     NODE_CALL,                  /* name(arguments...) */
     NODE_NUMBER,                /* an integer or character literal */
     NODE_FNUMBER,               /* a floating-point literal */
+    NODE_STRING,                /* a string literal */
     NODE_IDENTIFIER,            /* a variable name */
     NODE_EXPRESSION_STATEMENT   /* expression; */
 } NodeType;
@@ -211,16 +222,21 @@ struct ASTNode {
         /* NODE_PROGRAM */
         struct {
             struct ASTNode **functions;
-            int count;
+            struct ASTNode **imports;
+            int function_count;
+            int import_count;
+            int function_capacity;
+            int import_capacity;
         } program;
 
         /* NODE_FUNCTION */
         struct {
             char name[MAX_NAME];
-            char parameters[MAX_PARAMETERS][MAX_NAME];
-            Type parameter_types[MAX_PARAMETERS];
-            Type return_type;
+            char **parameters;        /* dynamically allocated array of char* */
+            Type *parameter_types;    /* dynamically allocated array */
             int parameter_count;
+            int parameter_capacity;
+            Type return_type;
             struct ASTNode *body;
         } function;
 
@@ -228,6 +244,7 @@ struct ASTNode {
         struct {
             struct ASTNode **statements;
             int count;
+            int capacity;
         } block;
 
         /* NODE_RETURN */
@@ -289,7 +306,23 @@ struct ASTNode {
             char name[MAX_NAME];
             struct ASTNode **arguments;
             int argument_count;
+            int argument_capacity;
         } call;
+
+        /* NODE_IMPORT
+         * import("module1", "module2");
+         * `names` holds the module name strings, `count` how many. */
+        struct {
+            char names[MAX_IMPORTS][MAX_NAME];
+            int count;
+        } import_statement;
+
+        /* NODE_NAMESPACE_ACCESS
+         * namespace.identifier, e.g. maths.sqrt. */
+        struct {
+            char namespace[MAX_NAME];
+            char name[MAX_NAME];
+        } namespace_access;
 
         /* NODE_NUMBER */
         struct {
@@ -305,6 +338,15 @@ struct ASTNode {
             double value;
             int is_f32;
         } float_number;
+
+        /* NODE_STRING
+         * `index` refers to an entry in the string literal pool
+         * (see codegen.c). The label for the pooled string is produced by
+         * string_label(index).
+         */
+        struct {
+            int index;
+        } string;
 
         /* NODE_IDENTIFIER */
         struct {
@@ -407,8 +449,9 @@ typedef struct Local {
     int offset;
 } Local;
 
-extern Local locals[MAX_LOCALS];
+extern Local *locals;           /* dynamically allocated array */
 extern int local_count;         /* how many locals are currently registered */
+extern int local_capacity;      /* current capacity of the locals array */
 extern int frame_size;          /* bytes needed for locals, before alignment */
 
 /* Floating-point literals are pooled and emitted into the data section. */
@@ -419,6 +462,22 @@ typedef struct {
 
 extern FloatLiteral float_literals[MAX_FLOAT_LITERALS];
 extern int float_literal_count;
+
+/* String literals are pooled and emitted into the read-only data section.
+ * Each string is heap-allocated so there is no fixed maximum length. */
+typedef struct {
+    char *value;
+} StringLiteral;
+
+extern StringLiteral *string_literals;   /* dynamically grown pool */
+extern int string_literal_count;
+extern int string_literal_capacity;
+
+/* Add a string literal to the pool, returning its index. */
+extern int add_string_literal(const char *value);
+
+/* Return a label name (.Lstr0, .Lstr1, ...) for a pooled string. */
+extern const char *string_label(int index);
 
 /* ================================================================
  * ERRORS AND MEMORY
@@ -504,6 +563,12 @@ extern void scan_locals(struct ASTNode *node);
  * reserve space for every local, then resets so codegen rebuilds in order.
  */
 extern int prepare_frame(struct ASTNode *function);
+
+/* Free the per-function locals array after code generation. */
+extern void free_locals(void);
+
+/* Mangle a qualified name for use as a symbol: replace '.' with '_'. */
+extern int mangle_symbol(const char *input, char *output, size_t output_size);
 
 /* ================================================================
  * x86-64 CODE GENERATOR
@@ -643,5 +708,43 @@ extern void print_usage(void);
 
 /* The entry point (defined in driver.c). */
 extern int drift_main(int argc, char **argv);
+
+/* ================================================================
+ * MODULE RESOLUTION
+ * ================================================================ */
+
+/* Kind of module: std. prefixed standard library or a user module. */
+typedef enum {
+    MODULE_STD,   /* std. prefixed: resolved against stdlib directory */
+    MODULE_USER   /* plain name: resolved relative to the source file */
+} ModuleKind;
+
+/* A resolved module. */
+typedef struct {
+    char name[MAX_NAME];     /* original module name, e.g. "std.maths" or "maths" */
+    char resolved_path[DRIFT_MAX_PATH];
+    ModuleKind kind;
+    int resolved;            /* 1 when the module has been located */
+} Module;
+
+/* The set of modules imported during the current compilation. */
+extern Module imported_modules[MAX_MODULES];
+extern int imported_module_count;
+
+/* Standard library directory. Centralised location discovery. */
+extern char stdlib_directory[DRIFT_MAX_PATH];
+extern int stdlib_directory_set;
+
+/* Register an import statement's modules. Returns 0 on success, -1 on error. */
+int module_register_import(const char *names[], int count);
+
+/* Resolve a module name to a filesystem path. Returns 0 on success. */
+int module_resolve(const char *module_name, char *out_path, size_t out_size);
+
+/* Return 1 when the module has already been imported (duplicate check). */
+int module_is_imported(const char *name);
+
+/* Initialise the standard library directory from the compiler location. */
+void module_init_stdlib_directory(void);
 
 #endif /* DRIFT_H */

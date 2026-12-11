@@ -12,6 +12,7 @@
 #include "drift.h"
 #include <ctype.h>
 #include <string.h>
+#include <stdlib.h>
 
 /* ================================================================
  * GLOBAL STATE (definitions, declarations are in drift.h)
@@ -21,6 +22,21 @@ const char *source;            /* whole source file, NUL-terminated */
 int source_position;           /* lexer's current character index */
 int current_line = 1;          /* current source line (for error messages) */
 Token token;                   /* the token the parser is looking at now */
+
+/*
+ * Replace token.name with a dynamically allocated copy of s.
+ * Frees any previously stored name first.
+ */
+static void set_token_name(const char *s) {
+    size_t len = strlen(s) + 1;
+    char *new_name = (char *)malloc(len);
+    if (!new_name) {
+        error("out of memory");
+    }
+    memcpy(new_name, s, len);
+    free(token.name);
+    token.name = new_name;
+}
 
 /* ================================================================
  * LEXER
@@ -59,7 +75,7 @@ void next_token(void) {
 
     if (source[source_position] == '\0') {
         token.type = TOK_EOF;
-        strcpy(token.name, "EOF");
+        set_token_name("EOF");
         return;
     }
 
@@ -96,12 +112,20 @@ void next_token(void) {
                     source[source_position] == 'F') {
                     source_position++;
                 }
-                snprintf(token.name, MAX_NAME, "%gf", token.double_value);
+                {
+                    char tmp[MAX_NAME];
+                    snprintf(tmp, sizeof(tmp), "%gf", token.double_value);
+                    set_token_name(tmp);
+                }
             } else {
                 token.type = TOK_FNUM;
                 token.double_value = value;
                 source_position = (int)(after - source);
-                snprintf(token.name, MAX_NAME, "%g", token.double_value);
+                {
+                    char tmp[MAX_NAME];
+                    snprintf(tmp, sizeof(tmp), "%g", token.double_value);
+                    set_token_name(tmp);
+                }
             }
             return;
         }
@@ -113,7 +137,11 @@ void next_token(void) {
             token.value = token.value * 10 + (source[source_position] - '0');
             source_position++;
         }
-        snprintf(token.name, MAX_NAME, "%d", token.value);
+        {
+            char tmp[MAX_NAME];
+            snprintf(tmp, sizeof(tmp), "%d", token.value);
+            set_token_name(tmp);
+        }
         return;
     }
 
@@ -147,7 +175,69 @@ void next_token(void) {
 
         token.type = TOK_CHARLIT;
         token.value = value;
-        snprintf(token.name, MAX_NAME, "'%c'", value ? value : ' ');
+        {
+            char tmp[MAX_NAME];
+            snprintf(tmp, sizeof(tmp), "'%c'", value ? value : ' ');
+            set_token_name(tmp);
+        }
+        return;
+    }
+
+    /* String literal: "..." with basic escape sequences.
+     * The buffer grows dynamically so strings have no fixed maximum length. */
+    if (source[source_position] == '"') {
+        size_t cap = 32;
+        size_t length = 0;
+        char *buffer = (char *)malloc(cap);
+        if (!buffer) {
+            error("out of memory");
+            return;
+        }
+        source_position++; /* skip opening quote */
+        while (source[source_position] != '"' &&
+               source[source_position] != '\0' &&
+               source[source_position] != '\n') {
+            char ch;
+            if (source[source_position] == '\\') {
+                source_position++;
+                switch (source[source_position]) {
+                case 'n':  ch = '\n'; break;
+                case 't':  ch = '\t'; break;
+                case 'r':  ch = '\r'; break;
+                case '0':  ch = '\0'; break;
+                case '\\': ch = '\\'; break;
+                case '"':  ch = '"';  break;
+                default:
+                    free(buffer);
+                    error("unknown escape sequence in string literal");
+                    return;
+                }
+                source_position++;
+            } else {
+                ch = source[source_position++];
+            }
+            if (length + 1 >= cap) {
+                cap *= 2;
+                char *grown = (char *)realloc(buffer, cap);
+                if (!grown) {
+                    free(buffer);
+                    error("out of memory");
+                    return;
+                }
+                buffer = grown;
+            }
+            buffer[length++] = ch;
+        }
+        if (source[source_position] != '"') {
+            free(buffer);
+            error("unterminated string literal");
+            return;
+        }
+        source_position++; /* skip closing quote */
+        buffer[length] = '\0';
+        set_token_name(buffer);
+        free(buffer);
+        token.type = TOK_STRING;
         return;
     }
 
@@ -166,11 +256,16 @@ void next_token(void) {
         }
 
         length = source_position - start;
-        if (length >= MAX_NAME) {
-            length = MAX_NAME - 1;
+        {
+            char *new_name = (char *)malloc((size_t)length + 1);
+            if (!new_name) {
+                error("out of memory");
+            }
+            memcpy(new_name, source + start, length);
+            new_name[length] = '\0';
+            free(token.name);
+            token.name = new_name;
         }
-        memcpy(token.name, source + start, length);
-        token.name[length] = '\0';
 
         if (strcmp(token.name, "i8") == 0) {
             token.type = TOK_I8;
@@ -200,6 +295,9 @@ void next_token(void) {
             token.type = TOK_FOR;
         } else if (strcmp(token.name, "return") == 0) {
             token.type = TOK_RETURN;
+        } else if (strcmp(token.name, "import") == 0) {
+            /* import keyword - added for module imports */
+            token.type = TOK_IMPORT;
         } else if (strcmp(token.name, "bool") == 0) {
             token.type = TOK_BOOL;
         } else if (strcmp(token.name, "true") == 0) {
@@ -219,7 +317,7 @@ void next_token(void) {
     if (source[source_position] == '=' &&
         source[source_position + 1] == '=') {
         token.type = TOK_EQ;
-        strcpy(token.name, "==");
+        set_token_name("==");
         source_position += 2;
         return;
     }
@@ -227,7 +325,7 @@ void next_token(void) {
     if (source[source_position] == '!' &&
         source[source_position + 1] == '=') {
         token.type = TOK_NEQ;
-        strcpy(token.name, "!=");
+        set_token_name("!=");
         source_position += 2;
         return;
     }
@@ -235,8 +333,10 @@ void next_token(void) {
     /* Everything else is a single-character token such as + or ; */
     {
         char character = source[source_position++];
-        token.name[0] = character;
-        token.name[1] = '\0';
+        char tmp[2];
+        tmp[0] = character;
+        tmp[1] = '\0';
+        set_token_name(tmp);
 
         switch (character) {
         case '+': token.type = TOK_PLUS;   return;
@@ -252,6 +352,7 @@ void next_token(void) {
         case '}': token.type = TOK_RBRACE; return;
         case ';': token.type = TOK_SEMI;   return;
         case ',': token.type = TOK_COMMA;  return;
+        case '.': token.type = TOK_DOT;    return;
         default:
             error("unexpected character '%c'", character);
         }
@@ -277,6 +378,9 @@ const char *token_type_name(DriftTokenType type) {
     case TOK_WHILE:  return "while";
     case TOK_FOR:    return "for";
     case TOK_RETURN: return "return";
+    case TOK_IMPORT: return "import";
+    case TOK_STRING: return "string literal";
+    case TOK_DOT:    return ".";
     case TOK_IDENT:  return "identifier";
     case TOK_NUM:    return "number";
     case TOK_FNUM:   return "floating-point number";

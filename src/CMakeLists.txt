@@ -16,6 +16,7 @@ set(DRIFT_SOURCES
     arm.c
     toolchain.c
     config.c
+    modules.c
 )
 
 if(WIN32)

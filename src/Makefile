@@ -3,7 +3,7 @@ CFLAGS ?= -std=c11 -Wall -Wextra -O2
 
 # Language pipeline.
 COMMON_SRCS = main.c driver.c lexer.c parser.c codegen.c x86.c arm.c \
-              toolchain.c config.c
+              toolchain.c config.c modules.c
 
 # Platform-specific process/path layer.
 ifeq ($(OS),Windows_NT)
@@ -18,7 +18,7 @@ SRCS = $(COMMON_SRCS) $(PLATFORM_SRCS)
 
 all: $(BIN) minicc
 
-$(BIN): $(SRCS) drift.h
+$(BIN): $(SRCS) drift.h modules.h
 	$(CC) $(CFLAGS) -o $@ $(SRCS)
 
 # Keep the old executable name working for existing scripts.

@@ -1,0 +1,13 @@
+// Standard library module: io
+//
+// Provides input and output functions. This is a placeholder for the future
+// standard library; actual function implementations are not yet provided.
+//
+// Import with:
+//
+//     import("std.io");
+//
+// Use as:
+//
+//     io.println(value);
+//     io.print(value);

@@ -40,9 +40,21 @@ void (*fatal_cleanup)(void);    /* optional temp-file cleanup on error */
 
 struct ASTNode *program_root;   /* the whole parsed program */
 
-Local locals[MAX_LOCALS];
+Local *locals;           /* dynamically allocated array */
 int local_count;         /* how many locals are currently registered */
+int local_capacity;      /* current capacity of the locals array */
 int frame_size;          /* bytes needed for locals, before alignment */
+
+/* Grow the locals array when it fills up. */
+static void grow_locals(void) {
+    int new_cap = local_capacity ? local_capacity * 2 : INITIAL_LOCAL_CAPACITY;
+    Local *grown = (Local *)realloc(locals, (size_t)new_cap * sizeof(Local));
+    if (!grown) {
+        error("out of memory");
+    }
+    locals = grown;
+    local_capacity = new_cap;
+}
 
 /* ================================================================
  * OUTPUT AND LABEL HELPERS
@@ -127,8 +139,8 @@ struct Local *find_local(const char *name) {
 struct Local *add_local(const char *name, Type type) {
     int size = type_size(type);
 
-    if (local_count >= MAX_LOCALS) {
-        error("too many local variables");
+    if (local_count >= local_capacity) {
+        grow_locals();
     }
 
     frame_size = (frame_size + size - 1) & ~(size - 1);
@@ -140,18 +152,46 @@ struct Local *add_local(const char *name, Type type) {
     return &locals[local_count - 1];
 }
 
+/*
+ * Mangle a qualified name for use as a symbol: replace '.' with '_'.
+ * Returns the length of the mangled name.
+ */
+int mangle_symbol(const char *input, char *output, size_t output_size) {
+    size_t i;
+    for (i = 0; i < output_size - 1 && input[i] != '\0'; i++) {
+        output[i] = (input[i] == '.') ? '_' : input[i];
+    }
+    output[i] = '\0';
+    return (int)i;
+}
+
 /* Find a function declaration so its signature can be used at call sites. */
 struct ASTNode *find_function(const char *name) {
     int i;
+    char bare[MAX_NAME];
+    const char *dot;
 
     if (!program_root) {
         return NULL;
     }
 
-    for (i = 0; i < program_root->program.count; i++) {
+    /* Try the full name first. */
+    for (i = 0; i < program_root->program.function_count; i++) {
         struct ASTNode *function = program_root->program.functions[i];
         if (strcmp(function->function.name, name) == 0) {
             return function;
+        }
+    }
+
+    /* If the name contains a '.', try the bare name after the dot. */
+    dot = strchr(name, '.');
+    if (dot) {
+        strcpy(bare, dot + 1);
+        for (i = 0; i < program_root->program.function_count; i++) {
+            struct ASTNode *function = program_root->program.functions[i];
+            if (strcmp(function->function.name, bare) == 0) {
+                return function;
+            }
         }
     }
     return NULL;
@@ -179,9 +219,15 @@ Type infer_type(struct ASTNode *node) {
         return node->float_number.is_f32 ? TYPE_F32 : TYPE_F64;
     case NODE_NUMBER:
         return TYPE_I32;
+    case NODE_STRING:
+        return TYPE_STR;
     case NODE_IDENTIFIER:
         local = find_local(node->identifier.name);
         return local ? local->type : TYPE_I32;
+    case NODE_NAMESPACE_ACCESS:
+        /* A qualified identifier resolves to the bare name's type. */
+        function = find_function(node->namespace_access.name);
+        return function ? function->function.return_type : TYPE_I32;
     case NODE_CALL:
         function = find_function(node->call.name);
         return function ? function->function.return_type : TYPE_I32;
@@ -272,6 +318,12 @@ int prepare_frame(struct ASTNode *function) {
     int i;
     int aligned_size;
 
+    if (!locals) {
+        local_capacity = INITIAL_LOCAL_CAPACITY;
+        locals = (Local *)allocate(
+            (size_t)local_capacity * sizeof(Local));
+    }
+
     local_count = 0;
     frame_size = 0;
 
@@ -293,4 +345,13 @@ int prepare_frame(struct ASTNode *function) {
     }
 
     return aligned_size;
+}
+
+/* Free the locals array after a function has been fully code-generated. */
+void free_locals(void) {
+    free(locals);
+    locals = NULL;
+    local_count = 0;
+    local_capacity = 0;
+    frame_size = 0;
 }

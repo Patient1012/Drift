@@ -126,6 +126,58 @@ const char *float_label(int index) {
 }
 
 /* ================================================================
+ * STRING LITERAL POOL
+ * ================================================================ */
+
+/*
+ * String literals cannot be emitted as immediates, so they are gathered
+ * here and emitted once as null-terminated byte strings in the read-only
+ * data section after the functions.
+ */
+StringLiteral *string_literals;   /* dynamically grown pool */
+int string_literal_count;
+int string_literal_capacity;
+
+int add_string_literal(const char *value) {
+    int i;
+
+    for (i = 0; i < string_literal_count; i++) {
+        if (strcmp(string_literals[i].value, value) == 0) {
+            return i;
+        }
+    }
+
+    if (string_literal_count >= string_literal_capacity) {
+        int new_cap = string_literal_capacity ? string_literal_capacity * 2 : 16;
+        StringLiteral *grown = (StringLiteral *)realloc(
+            string_literals,
+            (size_t)new_cap * sizeof(StringLiteral));
+        if (!grown) {
+            error("out of memory");
+        }
+        string_literals = grown;
+        string_literal_capacity = new_cap;
+    }
+
+    {
+        size_t vlen = strlen(value) + 1;
+        char *vcopy = (char *)malloc(vlen);
+        if (!vcopy) {
+            error("out of memory");
+        }
+        memcpy(vcopy, value, vlen);
+        string_literals[string_literal_count].value = vcopy;
+    }
+    return string_literal_count++;
+}
+
+const char *string_label(int index) {
+    static char buffer[32];
+    snprintf(buffer, sizeof(buffer), ".Lstr%d", index);
+    return buffer;
+}
+
+/* ================================================================
  * TYPES
  * ================================================================ */
 
@@ -134,7 +186,10 @@ int is_float_type(Type type) {
 }
 
 int type_size(Type type) {
-    return type == TYPE_F64 ? 8 : 4;
+    if (type == TYPE_F64 || type == TYPE_STR) {
+        return 8;
+    }
+    return 4;
 }
 
 const char *type_name(Type type) {
@@ -144,6 +199,7 @@ const char *type_name(Type type) {
     case TYPE_I16:  return "i16";
     case TYPE_CHAR: return "char";
     case TYPE_BOOL: return "bool";
+    case TYPE_STR:  return "str";
     case TYPE_F32:  return "f32";
     case TYPE_F64:  return "f64";
     }
@@ -177,8 +233,10 @@ Type parse_type(void) {
     case TOK_F32:  type = TYPE_F32; break;
     case TOK_F64:  type = TYPE_F64; break;
     case TOK_I64:
-    case TOK_STR:
         error("type '%s' is not supported yet", token.name);
+        break;
+    case TOK_STR:
+        type = TYPE_STR;
         break;
     default:
         error("expected a type but found '%s'", token.name);
@@ -202,6 +260,43 @@ struct ASTNode *new_node(NodeType type) {
     struct ASTNode *node = allocate(sizeof(struct ASTNode));
     node->type = type;
     node->line = token.line;
+
+    /* Initialize dynamically grown arrays with initial capacity. */
+    switch (type) {
+    case NODE_FUNCTION:
+        node->function.parameters = (char **)allocate(
+            INITIAL_PARAMETER_CAPACITY * sizeof(char *));
+        node->function.parameter_types = (Type *)allocate(
+            INITIAL_PARAMETER_CAPACITY * sizeof(Type));
+        node->function.parameter_count = 0;
+        node->function.parameter_capacity = INITIAL_PARAMETER_CAPACITY;
+        break;
+    case NODE_BLOCK:
+        node->block.statements = (struct ASTNode **)allocate(
+            INITIAL_STATEMENT_CAPACITY * sizeof(struct ASTNode *));
+        node->block.count = 0;
+        node->block.capacity = INITIAL_STATEMENT_CAPACITY;
+        break;
+    case NODE_CALL:
+        node->call.arguments = (struct ASTNode **)allocate(
+            INITIAL_ARGUMENT_CAPACITY * sizeof(struct ASTNode *));
+        node->call.argument_count = 0;
+        node->call.argument_capacity = INITIAL_ARGUMENT_CAPACITY;
+        break;
+    case NODE_PROGRAM:
+        node->program.functions = (struct ASTNode **)allocate(
+            INITIAL_FUNCTION_CAPACITY * sizeof(struct ASTNode *));
+        node->program.imports = (struct ASTNode **)allocate(
+            INITIAL_FUNCTION_CAPACITY * sizeof(struct ASTNode *));
+        node->program.function_count = 0;
+        node->program.import_count = 0;
+        node->program.function_capacity = INITIAL_FUNCTION_CAPACITY;
+        node->program.import_capacity = INITIAL_FUNCTION_CAPACITY;
+        break;
+    default:
+        break;
+    }
+
     return node;
 }
 
@@ -213,6 +308,8 @@ struct ASTNode *new_node(NodeType type) {
 
 struct ASTNode *parse_expression(void);
 struct ASTNode *parse_statement(void);
+struct ASTNode *parse_import_statement(void);
+static void grow_call_arguments(struct ASTNode *node);
 
 /* ================================================================
  * EXPRESSION PARSING
@@ -256,34 +353,93 @@ struct ASTNode *parse_primary(void) {
         return node;
     }
 
+    if (token.type == TOK_STRING) {
+        struct ASTNode *node = new_node(NODE_STRING);
+        node->string.index = add_string_literal(token.name);
+        next_token();
+        return node;
+    }
+
     /*
-     * An identifier is either a variable read (`x`) or a function call
-     * (`name(...)`). We only know which one after seeing the next token.
+     * An identifier is either:
+     *   - a qualified name: `namespace.identifier`
+     *   - a variable read: `x`
+     *   - a function call: `name(...)` or `namespace.name(...)`
+     * We only know which one after seeing the next token(s).
      */
     if (token.type == TOK_IDENT) {
-        char name[MAX_NAME];
-        strcpy(name, token.name);
+        char first[MAX_NAME];
+        strcpy(first, token.name);
         next_token();
+
+        /* Qualified name: namespace.identifier or namespace.identifier(...) */
+        if (token.type == TOK_DOT) {
+            char second[MAX_NAME];
+            next_token();
+            if (token.type != TOK_IDENT) {
+                error("expected identifier after '.' in qualified name");
+            }
+            strcpy(second, token.name);
+            next_token();
+
+            if (token.type == TOK_LPAREN) {
+                /* namespace.name(arguments) */
+                struct ASTNode *node;
+                next_token();
+
+                node = new_node(NODE_CALL);
+                {
+                char qualified[MAX_NAME * 2];
+                snprintf(qualified, sizeof(qualified), "%s.%s", first, second);
+                strcpy(node->call.name, qualified);
+            }
+
+                if (token.type != TOK_RPAREN) {
+                    if (node->call.argument_count >= node->call.argument_capacity) {
+                        grow_call_arguments(node);
+                    }
+                    node->call.arguments[node->call.argument_count++] =
+                        parse_expression();
+                    while (token.type == TOK_COMMA) {
+                        next_token();
+                        if (node->call.argument_count >= node->call.argument_capacity) {
+                            grow_call_arguments(node);
+                        }
+                        node->call.arguments[node->call.argument_count++] =
+                            parse_expression();
+                    }
+                }
+
+                expect(TOK_RPAREN);
+                return node;
+            }
+
+            /* namespace.identifier as a value */
+            {
+                struct ASTNode *node = new_node(NODE_NAMESPACE_ACCESS);
+                strcpy(node->namespace_access.namespace, first);
+                strcpy(node->namespace_access.name, second);
+                return node;
+            }
+        }
 
         if (token.type == TOK_LPAREN) {
             struct ASTNode *node;
             next_token();
 
             node = new_node(NODE_CALL);
-            strcpy(node->call.name, name);
-            node->call.arguments = allocate(
-                MAX_ARGUMENTS * sizeof(struct ASTNode *));
-            node->call.argument_count = 0;
+            strcpy(node->call.name, first);
 
-            /* Parse comma-separated arguments until the closing ')'. */
             if (token.type != TOK_RPAREN) {
+                if (node->call.argument_count >= node->call.argument_capacity) {
+                    grow_call_arguments(node);
+                }
                 node->call.arguments[node->call.argument_count++] =
                     parse_expression();
-
                 while (token.type == TOK_COMMA) {
                     next_token();
-                    if (node->call.argument_count >= MAX_ARGUMENTS) {
-                        error("too many arguments");
+                    if (node->call.argument_count >= node->call.argument_capacity) {
+                        grow_call_arguments(node);
                     }
                     node->call.arguments[node->call.argument_count++] =
                         parse_expression();
@@ -294,10 +450,10 @@ struct ASTNode *parse_primary(void) {
             return node;
         }
 
-        /* No '(' followed the name, so this is a variable read. */
+        /* No '.' or '(' followed the name, so this is a variable read. */
         {
             struct ASTNode *node = new_node(NODE_IDENTIFIER);
-            strcpy(node->identifier.name, name);
+            strcpy(node->identifier.name, first);
             return node;
         }
     }
@@ -400,15 +556,37 @@ struct ASTNode *parse_expression(void) {
  * Parse statements until the matching '}'. The caller has already consumed
  * the opening '{' and will consume the closing '}'.
  */
+static void grow_block_statements(struct ASTNode *block) {
+    int new_cap = block->block.capacity * 2;
+    struct ASTNode **grown = (struct ASTNode **)realloc(
+        block->block.statements,
+        (size_t)new_cap * sizeof(struct ASTNode *));
+    if (!grown) {
+        error("out of memory");
+    }
+    block->block.statements = grown;
+    block->block.capacity = new_cap;
+}
+
+static void grow_call_arguments(struct ASTNode *node) {
+    int new_cap = node->call.argument_capacity * 2;
+    struct ASTNode **grown = (struct ASTNode **)realloc(
+        node->call.arguments,
+        (size_t)new_cap * sizeof(struct ASTNode *));
+    if (!grown) {
+        error("out of memory");
+    }
+    node->call.arguments = grown;
+    node->call.argument_capacity = new_cap;
+}
+
 struct ASTNode *parse_block(void) {
     struct ASTNode *block = new_node(NODE_BLOCK);
-    block->block.statements = allocate(
-        MAX_STATEMENTS * sizeof(struct ASTNode *));
     block->block.count = 0;
 
     while (token.type != TOK_RBRACE && token.type != TOK_EOF) {
-        if (block->block.count >= MAX_STATEMENTS) {
-            error("too many statements in block");
+        if (block->block.count >= block->block.capacity) {
+            grow_block_statements(block);
         }
         block->block.statements[block->block.count++] = parse_statement();
     }
@@ -569,7 +747,7 @@ struct ASTNode *parse_statement(void) {
 
     if (token.type == TOK_I8 || token.type == TOK_I16 || token.type == TOK_I32 ||
         token.type == TOK_I64 || token.type == TOK_CHAR || token.type == TOK_F32 ||
-        token.type == TOK_F64 || token.type == TOK_BOOL) {
+        token.type == TOK_F64 || token.type == TOK_BOOL || token.type == TOK_STR) {
         struct ASTNode *node;
         Type type = parse_type();
 
@@ -625,12 +803,94 @@ struct ASTNode *parse_statement(void) {
 }
 
 /*
+ * Parse an import statement:
+ *
+ *     import("module1", "module2");
+ *     import("std.maths");
+ *
+ * Module names are string literals. Multiple modules may be imported
+ * in a single statement, separated by commas.
+ */
+struct ASTNode *parse_import_statement(void) {
+    struct ASTNode *node = new_node(NODE_IMPORT);
+    int line = node->line;
+
+    /* Consume the 'import' keyword. */
+    expect(TOK_IMPORT);
+
+    /* Expect '(' */
+    if (token.type != TOK_LPAREN) {
+        error_at(line, "expected '(' after 'import' keyword");
+    }
+    next_token();
+
+    /* Parse comma-separated module name strings. */
+    if (token.type == TOK_RPAREN) {
+        error_at(line, "expected at least one module name in import");
+    }
+
+    while (token.type != TOK_RPAREN) {
+        if (node->import_statement.count >= MAX_IMPORTS) {
+            error_at(line, "too many modules in import statement");
+        }
+
+        if (token.type != TOK_STRING) {
+            error_at(line,
+                     "expected a string literal for module name, "
+                     "found '%s'",
+                     token_type_name(token.type));
+        }
+
+        strcpy(node->import_statement.names[
+                   node->import_statement.count],
+               token.name);
+        node->import_statement.count++;
+        next_token();
+
+        if (token.type == TOK_COMMA) {
+            next_token();
+            if (token.type == TOK_RPAREN) {
+                error_at(line, "expected module name after ','");
+            }
+        } else if (token.type != TOK_RPAREN) {
+            error_at(line, "expected ',' or ')' after module name");
+        }
+    }
+
+    next_token(); /* consume ')' */
+
+    /* Expect semicolon terminator. */
+    if (token.type != TOK_SEMI) {
+        error_at(line, "expected ';' after import statement");
+    }
+    next_token();
+
+    return node;
+}
+
+/*
  * Functions always look like:
  *
  *     i32 name(i32 parameter, f64 another) { ... }
  *
  * The return type and every parameter type are required.
  */
+static void grow_parameters(struct ASTNode *node) {
+    int new_cap = node->function.parameter_capacity * 2;
+    char **grown_names = (char **)realloc(
+        node->function.parameters,
+        (size_t)new_cap * sizeof(char *));
+    Type *grown_types = (Type *)realloc(
+        node->function.parameter_types,
+        (size_t)new_cap * sizeof(Type));
+    if (!grown_names || !grown_types) {
+        error("out of memory");
+    }
+    node->function.parameters = grown_names;
+    node->function.parameter_types = grown_types;
+    node->function.parameter_capacity = new_cap;
+}
+
 struct ASTNode *parse_function(void) {
     struct ASTNode *node;
 
@@ -646,33 +906,31 @@ struct ASTNode *parse_function(void) {
     node->function.parameter_count = 0;
 
     if (token.type != TOK_RPAREN) {
-        if (node->function.parameter_count >= MAX_PARAMETERS) {
-            error("too many parameters");
-        }
-        node->function.parameter_types[node->function.parameter_count] =
-            parse_type();
-        if (token.type != TOK_IDENT) {
-            error("expected a parameter name");
-        }
-        strcpy(node->function.parameters[node->function.parameter_count],
-               token.name);
-        node->function.parameter_count++;
-        next_token();
-
-        while (token.type == TOK_COMMA) {
-            next_token();
-            if (node->function.parameter_count >= MAX_PARAMETERS) {
-                error("too many parameters");
+        for (;;) {
+            if (node->function.parameter_count >= node->function.parameter_capacity) {
+                grow_parameters(node);
             }
             node->function.parameter_types[node->function.parameter_count] =
                 parse_type();
             if (token.type != TOK_IDENT) {
                 error("expected a parameter name");
             }
-            strcpy(
-                node->function.parameters[node->function.parameter_count],
-                token.name);
+            {
+                size_t namelen = strlen(token.name) + 1;
+                char *pname = (char *)malloc(namelen);
+                if (!pname) {
+                    error("out of memory");
+                }
+                memcpy(pname, token.name, namelen);
+                node->function.parameters[node->function.parameter_count] =
+                    pname;
+            }
             node->function.parameter_count++;
+            next_token();
+
+            if (token.type != TOK_COMMA) {
+                break;
+            }
             next_token();
         }
     }
@@ -685,20 +943,52 @@ struct ASTNode *parse_function(void) {
 }
 
 /*
- * A Drift file is just a list of functions until end of file.
+ * A Drift file is a list of import statements and function declarations.
+ * Import statements may appear anywhere at the top level.
  */
+static void grow_program_functions(struct ASTNode *program) {
+    int new_cap = program->program.function_capacity * 2;
+    struct ASTNode **grown = (struct ASTNode **)realloc(
+        program->program.functions,
+        (size_t)new_cap * sizeof(struct ASTNode *));
+    if (!grown) {
+        error("out of memory");
+    }
+    program->program.functions = grown;
+    program->program.function_capacity = new_cap;
+}
+
+static void grow_program_imports(struct ASTNode *program) {
+    int new_cap = program->program.import_capacity * 2;
+    struct ASTNode **grown = (struct ASTNode **)realloc(
+        program->program.imports,
+        (size_t)new_cap * sizeof(struct ASTNode *));
+    if (!grown) {
+        error("out of memory");
+    }
+    program->program.imports = grown;
+    program->program.import_capacity = new_cap;
+}
+
 struct ASTNode *parse_program(void) {
     struct ASTNode *program = new_node(NODE_PROGRAM);
-    program->program.functions = allocate(
-        MAX_FUNCTIONS * sizeof(struct ASTNode *));
-    program->program.count = 0;
+    program->program.function_count = 0;
+    program->program.import_count = 0;
 
     while (token.type != TOK_EOF) {
-        if (program->program.count >= MAX_FUNCTIONS) {
-            error("too many functions");
+        if (token.type == TOK_IMPORT) {
+            if (program->program.import_count >= program->program.import_capacity) {
+                grow_program_imports(program);
+            }
+            program->program.imports[program->program.import_count++] =
+                parse_import_statement();
+        } else {
+            if (program->program.function_count >= program->program.function_capacity) {
+                grow_program_functions(program);
+            }
+            program->program.functions[program->program.function_count++] =
+                parse_function();
         }
-        program->program.functions[program->program.count++] =
-            parse_function();
     }
 
     return program;

@@ -1,0 +1,13 @@
+// Standard library module: str
+//
+// Provides string manipulation functions. This is a placeholder for the future
+// standard library; actual function implementations are not yet provided.
+//
+// Import with:
+//
+//     import("std.str");
+//
+// Use as:
+//
+//     str.length(s);
+//     str.concat(a, b);

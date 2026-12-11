@@ -77,8 +77,12 @@ static void emit_x86_load_local(struct Local *local, Type wanted) {
     case TYPE_I16:
         emit("    movsx   eax, WORD PTR [rbp-%d]", local->offset);
         break;
+    case TYPE_I8:
     case TYPE_CHAR:
         emit("    movsx   eax, BYTE PTR [rbp-%d]", local->offset);
+        break;
+    case TYPE_STR:
+        emit("    mov     rax, QWORD PTR [rbp-%d]", local->offset);
         break;
     default:
         emit("    mov     eax, DWORD PTR [rbp-%d]", local->offset);
@@ -105,6 +109,9 @@ static void emit_x86_store_local(struct Local *local) {
         break;
     case TYPE_CHAR:
         emit("    mov     BYTE PTR [rbp-%d], al", local->offset);
+        break;
+    case TYPE_STR:
+        emit("    mov     QWORD PTR [rbp-%d], rax", local->offset);
         break;
     default:
         emit("    mov     DWORD PTR [rbp-%d], eax", local->offset);
@@ -161,6 +168,12 @@ static void generate_x86_expression(struct ASTNode *node, Type wanted) {
         emit_x86_convert(TYPE_I32, wanted);
         break;
 
+    case NODE_STRING: {
+        int index = node->string.index;
+        emit("    lea     rax, [rip + %s]", string_label(index));
+        break;
+    }
+
     case NODE_FNUMBER: {
         Type literal_type =
             node->float_number.is_f32 ? TYPE_F32 : TYPE_F64;
@@ -183,6 +196,18 @@ static void generate_x86_expression(struct ASTNode *node, Type wanted) {
         if (!local) {
             error_at(node->line, "undefined variable '%s'",
                      node->identifier.name);
+        }
+        emit_x86_load_local(local, wanted);
+        break;
+    }
+
+    case NODE_NAMESPACE_ACCESS: {
+        /* A qualified identifier used as a value resolves like a variable
+         * read, looking up the bare name after the namespace. */
+        struct Local *local = find_local(node->namespace_access.name);
+        if (!local) {
+            error_at(node->line, "undefined variable '%s'",
+                     node->namespace_access.name);
         }
         emit_x86_load_local(local, wanted);
         break;
@@ -361,7 +386,11 @@ static void generate_x86_expression(struct ASTNode *node, Type wanted) {
         }
 
         emit("    xor     eax, eax");
-        emit("    call    %s", platform_symbol(node->call.name));
+        {
+            char mangled[MAX_NAME];
+            mangle_symbol(node->call.name, mangled, sizeof(mangled));
+            emit("    call    %s", platform_symbol(mangled));
+        }
         emit_x86_convert(return_type, wanted);
         break;
     }
@@ -380,7 +409,7 @@ static void generate_x86_statement(struct ASTNode *node) {
                                 current_return_type);
         if (current_return_type == TYPE_I16) {
             emit("    movsx   eax, ax");
-        } else if (current_return_type == TYPE_CHAR) {
+        } else if (current_return_type == TYPE_I8 || current_return_type == TYPE_CHAR) {
             emit("    movsx   eax, al");
         } else if (current_return_type == TYPE_F32) {
             /* Keep eax populated for main/exit-code compatibility. */
@@ -519,6 +548,8 @@ static void generate_x86_statement(struct ASTNode *node) {
  * stack slot, while f64 locals get an 8-byte slot.
  */
 static void generate_x86_function(struct ASTNode *function) {
+    const char *integer_64[] =
+        {"rdi", "rsi", "rdx", "rcx", "r8", "r9"};
     const char *integer_32[] =
         {"edi", "esi", "edx", "ecx", "r8d", "r9d"};
     const char *integer_16[] =
@@ -570,6 +601,10 @@ static void generate_x86_function(struct ASTNode *function) {
                 emit("    mov     BYTE PTR [rbp-%d], %s",
                      locals[i].offset, integer_8[integer_index]);
                 break;
+            case TYPE_STR:
+                emit("    mov     QWORD PTR [rbp-%d], %s",
+                     locals[i].offset, integer_64[integer_index]);
+                break;
             default:
                 emit("    mov     DWORD PTR [rbp-%d], %s",
                      locals[i].offset, integer_32[integer_index]);
@@ -590,6 +625,8 @@ static void generate_x86_function(struct ASTNode *function) {
     }
     emit("    leave");
     emit("    ret");
+
+    free_locals();
 }
 
 void generate_x86_program(struct ASTNode *program) {
@@ -599,11 +636,11 @@ void generate_x86_program(struct ASTNode *program) {
     emit("    .intel_syntax noprefix");
     emit("    .text");
 
-    for (i = 0; i < program->program.count; i++) {
+    for (i = 0; i < program->program.function_count; i++) {
         generate_x86_function(program->program.functions[i]);
     }
 
-    if (float_literal_count > 0) {
+    if (float_literal_count > 0 || string_literal_count > 0) {
         emit("");
         emit_readonly_data_section();
         emit("    .p2align 3");
@@ -619,6 +656,14 @@ void generate_x86_program(struct ASTNode *program) {
                 memcpy(&bits, &float_literals[i].value, sizeof(bits));
                 emit("    .quad 0x%016llx", (unsigned long long)bits);
             }
+        }
+        for (i = 0; i < string_literal_count; i++) {
+            int j;
+            emit("%s:", string_label(i));
+            for (j = 0; string_literals[i].value[j] != '\0'; j++) {
+                emit("    .byte %d", (unsigned char)string_literals[i].value[j]);
+            }
+            emit("    .byte 0");
         }
     }
 

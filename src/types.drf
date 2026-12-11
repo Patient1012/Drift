@@ -1,4 +1,4 @@
-// A program that exercises i16, f32, f64 and C-style char. Expected exit: 42.
+// A program that exercises i8, i16, f32, f64 and C-style char. Expected exit: 42.
 
 i16 narrow() {
     i16 x = 32767;

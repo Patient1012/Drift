@@ -1,12 +1,9 @@
-# Drif
+# Drift
 
 > **Note:** The C implementation of the Drift compiler currently lives in
 > [`simplified/`](simplified/README.md). It supports native builds on Linux,
 > macOS, and Windows. The text below describes the older Drift-LLVM proof of
 > concept.
-
-This is a proof of concept, not a complete implementation of the Drift specification. The first
-end-to-end target is:
 
 ```drift
 i32 main()

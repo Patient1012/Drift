@@ -77,8 +77,12 @@ static void emit_arm_load_local(struct Local *local, Type wanted) {
     case TYPE_I16:
         emit("    ldrsh   w0, [x29, #-%d]", local->offset);
         break;
+    case TYPE_I8:
     case TYPE_CHAR:
         emit("    ldrsb   w0, [x29, #-%d]", local->offset);
+        break;
+    case TYPE_STR:
+        emit("    ldr     x0, [x29, #-%d]", local->offset);
         break;
     default:
         emit("    ldr     w0, [x29, #-%d]", local->offset);
@@ -102,6 +106,9 @@ static void emit_arm_store_local(struct Local *local) {
         break;
     case TYPE_CHAR:
         emit("    strb    w0, [x29, #-%d]", local->offset);
+        break;
+    case TYPE_STR:
+        emit("    str     x0, [x29, #-%d]", local->offset);
         break;
     default:
         emit("    str     w0, [x29, #-%d]", local->offset);
@@ -170,6 +177,12 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
         emit_arm_convert(TYPE_I32, wanted);
         break;
 
+    case NODE_STRING: {
+        int index = node->string.index;
+        emit("    adr     x0, %s", string_label(index));
+        break;
+    }
+
     case NODE_FNUMBER: {
         /*
          * Materialise the IEEE-754 bit pattern in an integer register and
@@ -208,6 +221,16 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
         if (!local) {
             error_at(node->line, "undefined variable '%s'",
                      node->identifier.name);
+        }
+        emit_arm_load_local(local, wanted);
+        break;
+    }
+
+    case NODE_NAMESPACE_ACCESS: {
+        struct Local *local = find_local(node->namespace_access.name);
+        if (!local) {
+            error_at(node->line, "undefined variable '%s'",
+                     node->namespace_access.name);
         }
         emit_arm_load_local(local, wanted);
         break;
@@ -349,7 +372,11 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
             }
         }
 
-        emit("    bl      %s", platform_symbol(node->call.name));
+        {
+            char mangled[MAX_NAME];
+            mangle_symbol(node->call.name, mangled, sizeof(mangled));
+            emit("    bl      %s", platform_symbol(mangled));
+        }
         emit_arm_convert(return_type, wanted);
         break;
     }
@@ -368,7 +395,7 @@ static void generate_arm_statement(struct ASTNode *node) {
                                 current_return_type);
         if (current_return_type == TYPE_I16) {
             emit("    sxth    w0, w0");
-        } else if (current_return_type == TYPE_CHAR) {
+        } else if (current_return_type == TYPE_I8 || current_return_type == TYPE_CHAR) {
             emit("    sxtb    w0, w0");
         } else if (current_return_type == TYPE_F32) {
             /* Keep w0 populated for main/exit-code compatibility. */
@@ -542,6 +569,10 @@ static void generate_arm_function(struct ASTNode *function) {
                 emit("    strb    w%d, [x29, #-%d]",
                      integer_index, locals[i].offset);
                 break;
+            case TYPE_STR:
+                emit("    str     x%d, [x29, #-%d]",
+                     integer_index, locals[i].offset);
+                break;
             default:
                 emit("    str     w%d, [x29, #-%d]",
                      integer_index, locals[i].offset);
@@ -565,6 +596,8 @@ static void generate_arm_function(struct ASTNode *function) {
     emit("    mov     sp, x29");
     emit("    ldp     x29, x30, [sp], #16");
     emit("    ret");
+
+    free_locals();
 }
 
 void generate_arm_program(struct ASTNode *program) {
@@ -573,11 +606,11 @@ void generate_arm_program(struct ASTNode *program) {
     float_literal_count = 0;
     emit("    .text");
 
-    for (i = 0; i < program->program.count; i++) {
+    for (i = 0; i < program->program.function_count; i++) {
         generate_arm_function(program->program.functions[i]);
     }
 
-    if (float_literal_count > 0) {
+    if (float_literal_count > 0 || string_literal_count > 0) {
         emit("");
         emit_readonly_data_section();
         emit("    .p2align 3");
@@ -593,6 +626,14 @@ void generate_arm_program(struct ASTNode *program) {
                 memcpy(&bits, &float_literals[i].value, sizeof(bits));
                 emit("    .quad 0x%016llx", (unsigned long long)bits);
             }
+        }
+        for (i = 0; i < string_literal_count; i++) {
+            int j;
+            emit("%s:", string_label(i));
+            for (j = 0; string_literals[i].value[j] != '\0'; j++) {
+                emit("    .byte %d", (unsigned char)string_literals[i].value[j]);
+            }
+            emit("    .byte 0");
         }
     }
 

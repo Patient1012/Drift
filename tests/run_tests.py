@@ -324,6 +324,35 @@ class DriftTests(unittest.TestCase):
         result = tool("run", source, cwd=self.directory)
         self.assertEqual(result.returncode, 42, result.stderr)
 
+    def test_i8_signed_byte(self):
+        source = self.directory / "i8.drf"
+        write(
+            source,
+            "i8 narrow() {\n"
+            "    i8 x = 127;\n"
+            "    x = x + 1;\n"
+            "    return x;\n"
+            "}\n"
+            "i8 add(i8 a, i8 b) {\n"
+            "    return a + b;\n"
+            "}\n"
+            "i8 negate(i8 x) {\n"
+            "    return -x;\n"
+            "}\n"
+            "i32 main() {\n"
+            "    i8 n = narrow();\n"
+            "    if (n != -128) { return 1; }\n"
+            "    if (add(100, 20) != 120) { return 2; }\n"
+            "    if (negate(5) != -5) { return 3; }\n"
+            "    if (negate(-5) != 5) { return 4; }\n"
+            "    i8 x = 200;\n"
+            "    if (x != -56) { return 5; }\n"
+            "    return 42;\n"
+            "}\n",
+        )
+        result = tool("run", source, cwd=self.directory)
+        self.assertEqual(result.returncode, 42, result.stderr)
+
     def test_f32_literal_suffixes(self):
         source = self.directory / "literals.drf"
         write(
@@ -564,6 +593,112 @@ class DriftTests(unittest.TestCase):
         self.assertIn("linker failed", result.stderr)
         self.assertIn("exit code 5", result.stderr)
         self.assertIn("mock linker rejected the object", result.stderr)
+
+
+    # ------------------------------------------------------------------
+    # Import system tests
+    # ------------------------------------------------------------------
+
+    def test_import_single_module(self):
+        source = self.directory / "import_single.drf"
+        write(
+            source,
+            'import(\"maths\");\n'
+            'i32 maths_sqrt(i32 x) {\n'
+            '    return x / 2;\n'
+            '}\n'
+            'i32 main() {\n'
+            '    i32 x = maths.sqrt(25);\n'
+            '    return x;\n'
+            '}\n',
+        )
+        # Provide the user module file so it can be resolved.
+        write(self.directory / "maths.drf", "")
+        result = tool("run", source, cwd=self.directory)
+        self.assertEqual(result.returncode, 12, result.stderr)
+
+    def test_import_multiple_modules(self):
+        source = self.directory / "import_multi.drf"
+        write(
+            source,
+            'import(\"maths\", \"io\");\n'
+            'i32 maths_sqrt(i32 x) {\n'
+            '    return x / 2;\n'
+            '}\n'
+            'i32 io_print(i32 x) {\n'
+            '    return x;\n'
+            '}\n'
+            'i32 main() {\n'
+            '    i32 x = maths.sqrt(36);\n'
+            '    i32 y = io_print(7);\n'
+            '    return x + y;\n'
+            '}\n',
+        )
+        # Provide the user module files so they can be resolved.
+        write(self.directory / "maths.drf", "")
+        write(self.directory / "io.drf", "")
+        result = tool("run", source, cwd=self.directory)
+        self.assertEqual(result.returncode, 25, result.stderr)
+
+    def test_import_duplicate_modules_no_error(self):
+        source = self.directory / "import_dup.drf"
+        write(
+            source,
+            'import(\"maths\", \"maths\");\n'
+            'i32 maths_sqrt(i32 x) {\n'
+            '    return x / 2;\n'
+            '}\n'
+            'i32 main() {\n'
+            '    i32 x = maths.sqrt(30);\n'
+            '    return x;\n'
+            '}\n',
+        )
+        # Provide the user module file so it can be resolved.
+        write(self.directory / "maths.drf", "")
+        result = tool("run", source, cwd=self.directory)
+        self.assertEqual(result.returncode, 15, result.stderr)
+
+    def test_import_missing_module_fails(self):
+        source = self.directory / "import_missing.drf"
+        write(
+            source,
+            'import(\"std.nonexistent\");\n'
+            'i32 main() {\n'
+            '    return 0;\n'
+            '}\n',
+        )
+        result = tool("build", source, cwd=self.directory)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not resolve module", result.stderr)
+
+    def test_import_invalid_syntax_fails(self):
+        source = self.directory / "import_bad.drf"
+        write(
+            source,
+            'import maths;\n'
+            'i32 main() {\n'
+            '    return 0;\n'
+            '}\n',
+        )
+        result = tool("build", source, cwd=self.directory)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("expected '(' after 'import' keyword", result.stderr)
+
+    def test_import_missing_semicolon_fails(self):
+        source = self.directory / "import_semi.drf"
+        write(
+            source,
+            'import(\"maths\")\n'
+            'i32 main() {\n'
+            '    return 0;\n'
+            '}\n',
+        )
+        # Provide the user module file so resolution succeeds,
+        # then the missing semicolon is the error.
+        write(self.directory / "maths.drf", "")
+        result = tool("build", source, cwd=self.directory)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("expected ';' after import statement", result.stderr)
 
 
 def main():

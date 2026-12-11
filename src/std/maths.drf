@@ -1,0 +1,14 @@
+// Standard library module: maths
+//
+// Provides mathematical functions. This is a placeholder for the future
+// standard library; actual function implementations are not yet provided.
+//
+// Import with:
+//
+//     import("std.maths");
+//
+// Use as:
+//
+//     maths.sqrt(x);
+//     maths.sin(x);
+//     maths.cos(x);

@@ -14,6 +14,7 @@
  */
 
 #include "drift.h"
+#include "modules.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -528,6 +529,41 @@ static int compile_to_assembly(const char *input_path, const char *output_path) 
     program = parse_program();
     program_root = program;
 
+    /* Register and resolve imported modules. */
+    {
+        int i;
+        for (i = 0; i < program->program.import_count; i++) {
+            const char *names[MAX_IMPORTS];
+            int j;
+            for (j = 0; j < program->program.imports[i]->import_statement.count; j++) {
+                names[j] = program->program.imports[i]->import_statement.names[j];
+            }
+            if (module_register_import(names,
+                                         program->program.imports[i]->import_statement.count) != 0) {
+                fprintf(stderr,
+                        "drift: error: too many modules in import statement\n");
+                free(source_buffer);
+                source_path = NULL;
+                return -1;
+            }
+        }
+
+        /* Resolve every imported module and report missing ones. */
+        for (i = 0; i < imported_module_count; i++) {
+            char resolved[DRIFT_MAX_PATH];
+            if (module_resolve(imported_modules[i].name,
+                               resolved, sizeof(resolved)) != 0) {
+                fprintf(stderr,
+                        "drift: error: could not resolve module '%s'\n"
+                        "  No matching module file found.\n",
+                        imported_modules[i].name);
+                free(source_buffer);
+                source_path = NULL;
+                return -1;
+            }
+        }
+    }
+
     if (target_arch == TARGET_X86_64) {
         generate_x86_program(program);
     } else {
@@ -1031,6 +1067,8 @@ int drift_main(int argc, char **argv) {
         fprintf(stderr, "drift: error: %s\n", error);
         return 1;
     }
+
+    module_init_stdlib_directory();
 
     switch (options.command) {
     case COMMAND_COMPILE:
