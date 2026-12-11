@@ -155,7 +155,7 @@ const char *type_name(Type type) {
  * declaration. Used by the for-loop parser to decide whether the initializer
  * is typed (`for (i32 i = 0; ...)`) or untyped (`for (i = 0; ...)`).
  */
-int is_type_token(TokenType type) {
+int is_type_token(DriftTokenType type) {
     return type == TOK_I8 || type == TOK_I16 || type == TOK_I32 ||
            type == TOK_I64 || type == TOK_F32 || type == TOK_F64 ||
            type == TOK_CHAR || type == TOK_BOOL || type == TOK_STR;

@@ -259,7 +259,7 @@ void next_token(void) {
 }
 
 /* Return a human-readable spelling of a token type (for error messages). */
-const char *token_type_name(TokenType type) {
+const char *token_type_name(DriftTokenType type) {
     switch (type) {
     case TOK_I8:     return "i8";
     case TOK_I16:    return "i16";
@@ -307,7 +307,7 @@ const char *token_type_name(TokenType type) {
  * keeps parser functions short: expect(TOK_SEMI) means "there must be a
  * semicolon here".
  */
-void expect(TokenType type) {
+void expect(DriftTokenType type) {
     if (token.type != type) {
         error("expected '%s' but found '%s'",
               token_type_name(type), token.name);

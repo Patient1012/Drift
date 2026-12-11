@@ -8,6 +8,10 @@
  */
 
 #define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__)
+/* Darwin hides mkdtemp() unless the full C namespace is requested. */
+#define _DARWIN_C_SOURCE 1
+#endif
 
 #include "drift.h"
 

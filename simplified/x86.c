@@ -116,7 +116,7 @@ static void emit_x86_store_local(struct Local *local) {
  * Float comparisons use ucomiss/ucomisd. The parity flag marks unordered
  * (NaN) results, so equality excludes it and inequality includes it.
  */
-static void emit_x86_float_compare(TokenType op, Type float_type) {
+static void emit_x86_float_compare(DriftTokenType op, Type float_type) {
     if (float_type == TYPE_F32) {
         emit("    ucomiss xmm0, xmm1");
     } else {

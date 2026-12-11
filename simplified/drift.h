@@ -45,7 +45,7 @@
  * ================================================================ */
 
 /*
- * TokenType enumerates every token the lexer can produce.
+ * DriftTokenType enumerates every token the lexer can produce.
  *
  * Type keywords (TOK_I8 ... TOK_STR) can start a declaration. Control-flow
  * keywords include TOK_IF, TOK_ELSE, TOK_WHILE, TOK_FOR (the two loop
@@ -101,7 +101,7 @@ typedef enum {
     TOK_COMMA,
 
     TOK_EOF
-} TokenType;
+} DriftTokenType;
 
 /*
  * A token is the smallest meaningful piece of source text. `name` holds the
@@ -109,7 +109,7 @@ typedef enum {
  * the decoded literal; `line` is the source line for diagnostics.
  */
 typedef struct {
-    TokenType type;
+    DriftTokenType type;
     char name[MAX_NAME];
     int value;
     double double_value;
@@ -117,13 +117,13 @@ typedef struct {
 } Token;
 
 /* Return a human-readable spelling of a token type (for error messages). */
-extern const char *token_type_name(TokenType type);
+extern const char *token_type_name(DriftTokenType type);
 
 /*
  * Require the current token to be of a given type, then advance. Defined in
  * lexer.c.
  */
-extern void expect(TokenType type);
+extern void expect(DriftTokenType type);
 
 /* Save / restore lexer state (used for one-token lookahead in the parser). */
 typedef struct {
@@ -170,7 +170,7 @@ extern Type parse_type(void);
  * declaration. Used by the for-loop parser to decide whether the initializer
  * is typed (`for (i32 i = 0; ...)`) or untyped (`for (i = 0; ...)`).
  */
-extern int is_type_token(TokenType type);
+extern int is_type_token(DriftTokenType type);
 
 /* ================================================================
  * ABSTRACT SYNTAX TREE
@@ -279,7 +279,7 @@ struct ASTNode {
 
         /* NODE_BINARY */
         struct {
-            TokenType op;
+            DriftTokenType op;
             struct ASTNode *left;
             struct ASTNode *right;
         } binary;
@@ -482,7 +482,7 @@ extern Local *add_local(const char *name, Type type);
 extern struct ASTNode *find_function(const char *name);
 
 /* Return true when the token is a comparison operator. */
-extern int is_comparison_op(TokenType op);
+extern int is_comparison_op(DriftTokenType op);
 
 /* Work out whether an expression produces a floating-point value. */
 extern Type infer_type(struct ASTNode *node);

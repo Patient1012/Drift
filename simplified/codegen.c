@@ -161,7 +161,7 @@ struct ASTNode *find_function(const char *name) {
  * LIGHTWEIGHT TYPE INFERENCE
  * ================================================================ */
 
-int is_comparison_op(TokenType op) {
+int is_comparison_op(DriftTokenType op) {
     return op == TOK_LT || op == TOK_GT || op == TOK_EQ || op == TOK_NEQ;
 }
 

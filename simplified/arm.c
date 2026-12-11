@@ -113,7 +113,7 @@ static void emit_arm_store_local(struct Local *local) {
  * ARM64 float comparisons. Two extra comparisons detect NaN operands so
  * that `x == x` is false and `x != x` is true, matching the x86 backend.
  */
-static void emit_arm_float_compare(TokenType op, Type float_type) {
+static void emit_arm_float_compare(DriftTokenType op, Type float_type) {
     if (float_type == TYPE_F32) {
         emit("    fcmp    s0, s0");
         emit("    cset    w2, eq");
