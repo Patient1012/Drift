@@ -40,24 +40,39 @@ static Type current_return_type;
 static void generate_arm_expression(struct ASTNode *node, Type wanted);
 static void generate_arm_statement(struct ASTNode *node);
 
-/* Integer results live in w0; double results live in d0. */
-static void emit_arm_convert_result(int result_is_float, Type wanted) {
-    if (result_is_float == is_float_type(wanted)) {
+/* Integer results live in w0; float results live in s0/d0. */
+static void emit_arm_convert(Type from, Type to) {
+    if (from == to) {
         return;
     }
 
-    if (is_float_type(wanted)) {
-        emit("    scvtf   d0, w0");
-    } else {
-        emit("    fcvtzs  w0, d0");
+    if (from == TYPE_F32 && to == TYPE_F64) {
+        emit("    fcvt    d0, s0");
+    } else if (from == TYPE_F64 && to == TYPE_F32) {
+        emit("    fcvt    s0, d0");
+    } else if (is_float_type(from)) {
+        if (from == TYPE_F32) {
+            emit("    fcvtzs  w0, s0");
+        } else {
+            emit("    fcvtzs  w0, d0");
+        }
+    } else if (is_float_type(to)) {
+        if (to == TYPE_F32) {
+            emit("    scvtf   s0, w0");
+        } else {
+            emit("    scvtf   d0, w0");
+        }
     }
 }
 
-/* Load a local into w0 (or d0 for f64), sign-extending narrow types. */
+/* Load a local into w0 (or s0/d0 for floats), sign-extending narrow types. */
 static void emit_arm_load_local(struct Local *local, Type wanted) {
     switch (local->type) {
     case TYPE_F64:
         emit("    ldr     d0, [x29, #-%d]", local->offset);
+        break;
+    case TYPE_F32:
+        emit("    ldr     s0, [x29, #-%d]", local->offset);
         break;
     case TYPE_I16:
         emit("    ldrsh   w0, [x29, #-%d]", local->offset);
@@ -70,14 +85,17 @@ static void emit_arm_load_local(struct Local *local, Type wanted) {
         break;
     }
 
-    emit_arm_convert_result(local->type == TYPE_F64, wanted);
+    emit_arm_convert(local->type, wanted);
 }
 
-/* Store the low bits of w0/d0 according to the variable's type. */
+/* Store the low bits of w0/s0/d0 according to the variable's type. */
 static void emit_arm_store_local(struct Local *local) {
     switch (local->type) {
     case TYPE_F64:
         emit("    str     d0, [x29, #-%d]", local->offset);
+        break;
+    case TYPE_F32:
+        emit("    str     s0, [x29, #-%d]", local->offset);
         break;
     case TYPE_I16:
         emit("    strh    w0, [x29, #-%d]", local->offset);
@@ -92,16 +110,25 @@ static void emit_arm_store_local(struct Local *local) {
 }
 
 /*
- * ARM64 double comparisons. Two extra comparisons detect NaN operands so
+ * ARM64 float comparisons. Two extra comparisons detect NaN operands so
  * that `x == x` is false and `x != x` is true, matching the x86 backend.
  */
-static void emit_arm_float_compare(TokenType op) {
-    emit("    fcmp    d0, d0");
-    emit("    cset    w2, eq");
-    emit("    fcmp    d1, d1");
-    emit("    cset    w3, eq");
-    emit("    and     w2, w2, w3");     /* 1 when neither operand is NaN */
-    emit("    fcmp    d0, d1");
+static void emit_arm_float_compare(TokenType op, Type float_type) {
+    if (float_type == TYPE_F32) {
+        emit("    fcmp    s0, s0");
+        emit("    cset    w2, eq");
+        emit("    fcmp    s1, s1");
+        emit("    cset    w3, eq");
+        emit("    and     w2, w2, w3"); /* 1 when neither operand is NaN */
+        emit("    fcmp    s0, s1");
+    } else {
+        emit("    fcmp    d0, d0");
+        emit("    cset    w2, eq");
+        emit("    fcmp    d1, d1");
+        emit("    cset    w3, eq");
+        emit("    and     w2, w2, w3"); /* 1 when neither operand is NaN */
+        emit("    fcmp    d0, d1");
+    }
 
     switch (op) {
     case TOK_LT:
@@ -140,27 +167,39 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
                      (node->number.value >> 16) & 0xFFFF);
             }
         }
-        emit_arm_convert_result(0, wanted);
+        emit_arm_convert(TYPE_I32, wanted);
         break;
 
     case NODE_FNUMBER: {
         /*
-         * Materialise the IEEE-754 bit pattern in x0 and move it to d0.
-         * This avoids a PC-relative literal load, whose relocation syntax
-         * differs between ELF, Mach-O, and COFF. The same instruction
-         * sequence therefore assembles for every AArch64 target.
+         * Materialise the IEEE-754 bit pattern in an integer register and
+         * move it to the FP register. This avoids a PC-relative literal
+         * load, whose relocation syntax differs between ELF, Mach-O, and
+         * COFF. The same instruction sequence therefore assembles for every
+         * AArch64 target.
          */
-        uint64_t bits;
-        memcpy(&bits, &node->float_number.value, sizeof(bits));
-        emit("    movz    x0, #%u", (unsigned)(bits & 0xFFFFu));
-        emit("    movk    x0, #%u, lsl #16",
-             (unsigned)((bits >> 16) & 0xFFFFu));
-        emit("    movk    x0, #%u, lsl #32",
-             (unsigned)((bits >> 32) & 0xFFFFu));
-        emit("    movk    x0, #%u, lsl #48",
-             (unsigned)((bits >> 48) & 0xFFFFu));
-        emit("    fmov    d0, x0");
-        emit_arm_convert_result(1, wanted);
+        if (node->float_number.is_f32) {
+            float value = (float)node->float_number.value;
+            uint32_t bits;
+            memcpy(&bits, &value, sizeof(bits));
+            emit("    movz    w0, #%u", (unsigned)(bits & 0xFFFFu));
+            emit("    movk    w0, #%u, lsl #16",
+                 (unsigned)((bits >> 16) & 0xFFFFu));
+            emit("    fmov    s0, w0");
+            emit_arm_convert(TYPE_F32, wanted);
+        } else {
+            uint64_t bits;
+            memcpy(&bits, &node->float_number.value, sizeof(bits));
+            emit("    movz    x0, #%u", (unsigned)(bits & 0xFFFFu));
+            emit("    movk    x0, #%u, lsl #16",
+                 (unsigned)((bits >> 16) & 0xFFFFu));
+            emit("    movk    x0, #%u, lsl #32",
+                 (unsigned)((bits >> 32) & 0xFFFFu));
+            emit("    movk    x0, #%u, lsl #48",
+                 (unsigned)((bits >> 48) & 0xFFFFu));
+            emit("    fmov    d0, x0");
+            emit_arm_convert(TYPE_F64, wanted);
+        }
         break;
     }
 
@@ -177,17 +216,22 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
     case NODE_BINARY: {
         Type operand_type = binary_operand_type(node);
         int operands_are_float = is_float_type(operand_type);
-        int result_is_float;
+        Type result_type;
 
         generate_arm_expression(node->binary.left, operand_type);
-        if (operands_are_float) {
+        if (operand_type == TYPE_F32) {
+            emit("    str     s0, [sp, #-16]!");
+        } else if (operand_type == TYPE_F64) {
             emit("    str     d0, [sp, #-16]!");
         } else {
             emit("    str     w0, [sp, #-16]!");
         }
 
         generate_arm_expression(node->binary.right, operand_type);
-        if (operands_are_float) {
+        if (operand_type == TYPE_F32) {
+            emit("    fmov    s1, s0");
+            emit("    ldr     s0, [sp], #16");
+        } else if (operand_type == TYPE_F64) {
             emit("    fmov    d1, d0");
             emit("    ldr     d0, [sp], #16");
         } else {
@@ -197,7 +241,7 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
 
         if (is_comparison_op(node->binary.op)) {
             if (operands_are_float) {
-                emit_arm_float_compare(node->binary.op);
+                emit_arm_float_compare(node->binary.op, operand_type);
             } else {
                 emit("    cmp     w0, w1");
                 switch (node->binary.op) {
@@ -208,32 +252,52 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
                 default: error("unknown comparison operator");
                 }
             }
-            result_is_float = 0;
+            result_type = TYPE_I32;
         } else {
             switch (node->binary.op) {
             case TOK_PLUS:
-                emit(operands_are_float ? "    fadd    d0, d0, d1"
-                                        : "    add     w0, w0, w1");
+                if (operand_type == TYPE_F32) {
+                    emit("    fadd    s0, s0, s1");
+                } else if (operand_type == TYPE_F64) {
+                    emit("    fadd    d0, d0, d1");
+                } else {
+                    emit("    add     w0, w0, w1");
+                }
                 break;
             case TOK_MINUS:
-                emit(operands_are_float ? "    fsub    d0, d0, d1"
-                                        : "    sub     w0, w0, w1");
+                if (operand_type == TYPE_F32) {
+                    emit("    fsub    s0, s0, s1");
+                } else if (operand_type == TYPE_F64) {
+                    emit("    fsub    d0, d0, d1");
+                } else {
+                    emit("    sub     w0, w0, w1");
+                }
                 break;
             case TOK_STAR:
-                emit(operands_are_float ? "    fmul    d0, d0, d1"
-                                        : "    mul     w0, w0, w1");
+                if (operand_type == TYPE_F32) {
+                    emit("    fmul    s0, s0, s1");
+                } else if (operand_type == TYPE_F64) {
+                    emit("    fmul    d0, d0, d1");
+                } else {
+                    emit("    mul     w0, w0, w1");
+                }
                 break;
             case TOK_SLASH:
-                emit(operands_are_float ? "    fdiv    d0, d0, d1"
-                                        : "    sdiv    w0, w0, w1");
+                if (operand_type == TYPE_F32) {
+                    emit("    fdiv    s0, s0, s1");
+                } else if (operand_type == TYPE_F64) {
+                    emit("    fdiv    d0, d0, d1");
+                } else {
+                    emit("    sdiv    w0, w0, w1");
+                }
                 break;
             default:
                 error("unknown binary operator");
             }
-            result_is_float = operands_are_float;
+            result_type = operand_type;
         }
 
-        emit_arm_convert_result(result_is_float, wanted);
+        emit_arm_convert(result_type, wanted);
         break;
     }
 
@@ -253,9 +317,13 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
         for (i = node->call.argument_count - 1; i >= 0; i--) {
             Type argument_type = call_argument_type(node, i);
             generate_arm_expression(node->call.arguments[i], argument_type);
-            emit(is_float_type(argument_type)
-                     ? "    str     d0, [sp, #-16]!"
-                     : "    str     w0, [sp, #-16]!");
+            if (argument_type == TYPE_F32) {
+                emit("    str     s0, [sp, #-16]!");
+            } else if (argument_type == TYPE_F64) {
+                emit("    str     d0, [sp, #-16]!");
+            } else {
+                emit("    str     w0, [sp, #-16]!");
+            }
         }
 
         for (i = 0; i < node->call.argument_count; i++) {
@@ -263,7 +331,12 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
 
             if (is_float_type(argument_type)) {
                 if (float_index < 8) {
-                    emit("    ldr     d%d, [sp], #16", float_index++);
+                    if (argument_type == TYPE_F32) {
+                        emit("    ldr     s%d, [sp], #16", float_index);
+                    } else {
+                        emit("    ldr     d%d, [sp], #16", float_index);
+                    }
+                    float_index++;
                 } else {
                     emit("    add     sp, sp, #16");
                 }
@@ -277,7 +350,7 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
         }
 
         emit("    bl      %s", platform_symbol(node->call.name));
-        emit_arm_convert_result(is_float_type(return_type), wanted);
+        emit_arm_convert(return_type, wanted);
         break;
     }
 
@@ -297,6 +370,9 @@ static void generate_arm_statement(struct ASTNode *node) {
             emit("    sxth    w0, w0");
         } else if (current_return_type == TYPE_CHAR) {
             emit("    sxtb    w0, w0");
+        } else if (current_return_type == TYPE_F32) {
+            /* Keep w0 populated for main/exit-code compatibility. */
+            emit("    fcvtzs  w0, s0");
         } else if (current_return_type == TYPE_F64) {
             emit("    fcvtzs  w0, d0");
         }
@@ -447,8 +523,14 @@ static void generate_arm_function(struct ASTNode *function) {
 
         if (is_float_type(type)) {
             if (float_index < 8) {
-                emit("    str     d%d, [x29, #-%d]",
-                     float_index++, locals[i].offset);
+                if (type == TYPE_F32) {
+                    emit("    str     s%d, [x29, #-%d]",
+                         float_index, locals[i].offset);
+                } else {
+                    emit("    str     d%d, [x29, #-%d]",
+                         float_index, locals[i].offset);
+                }
+                float_index++;
             }
         } else if (integer_index < 8) {
             switch (type) {
@@ -475,7 +557,9 @@ static void generate_arm_function(struct ASTNode *function) {
 
     /* Functions without a return statement return 0. */
     emit("    mov     w0, #0");
-    if (is_float_type(current_return_type)) {
+    if (current_return_type == TYPE_F32) {
+        emit("    fmov    s0, wzr");
+    } else if (current_return_type == TYPE_F64) {
         emit("    fmov    d0, xzr");
     }
     emit("    mov     sp, x29");
@@ -499,7 +583,16 @@ void generate_arm_program(struct ASTNode *program) {
         emit("    .p2align 3");
         for (i = 0; i < float_literal_count; i++) {
             emit("%s:", float_label(i));
-            emit("    .double %.17g", float_literals[i]);
+            if (float_literals[i].is_f32) {
+                float value = (float)float_literals[i].value;
+                uint32_t bits;
+                memcpy(&bits, &value, sizeof(bits));
+                emit("    .long 0x%08x", (unsigned)bits);
+            } else {
+                uint64_t bits;
+                memcpy(&bits, &float_literals[i].value, sizeof(bits));
+                emit("    .quad 0x%016llx", (unsigned long long)bits);
+            }
         }
     }
 

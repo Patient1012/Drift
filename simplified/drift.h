@@ -75,7 +75,8 @@ typedef enum {
     /* literals */
     TOK_IDENT,   /* ordinary identifier / variable name */
     TOK_NUM,     /* integer literal */
-    TOK_FNUM,    /* floating-point literal */
+    TOK_FNUM,    /* 64-bit floating-point literal */
+    TOK_FNUM32,  /* 32-bit floating-point literal (f/F suffix) */
     TOK_CHARLIT, /* character literal */
 
     /* arithmetic */
@@ -141,7 +142,8 @@ extern void restore_lexer(LexerState state);
 /*
  * The types Drift can store and pass around. i16 and char are signed: they
  * are sign-extended when loaded and truncated when stored, while arithmetic
- * is performed at 32 bits. f64 uses 8-byte slots and IEEE double.
+ * is performed at 32 bits. f32 is IEEE binary32 in a 4-byte slot and f64 is
+ * IEEE binary64 in an 8-byte slot.
  */
 typedef enum {
     TYPE_I8,
@@ -149,6 +151,7 @@ typedef enum {
     TYPE_I32,
     TYPE_CHAR,
     TYPE_BOOL,
+    TYPE_F32,
     TYPE_F64
 } Type;
 
@@ -293,9 +296,14 @@ struct ASTNode {
             int value;
         } number;
 
-        /* NODE_FNUMBER */
+        /* NODE_FNUMBER
+         * `is_f32` is set for literals written with an f/F suffix. The value
+         * is always decoded as a double first; the literal is rounded to
+         * binary32 when the backends emit it.
+         */
         struct {
             double value;
+            int is_f32;
         } float_number;
 
         /* NODE_IDENTIFIER */
@@ -404,7 +412,12 @@ extern int local_count;         /* how many locals are currently registered */
 extern int frame_size;          /* bytes needed for locals, before alignment */
 
 /* Floating-point literals are pooled and emitted into the data section. */
-extern double float_literals[MAX_FLOAT_LITERALS];
+typedef struct {
+    double value;
+    int is_f32;
+} FloatLiteral;
+
+extern FloatLiteral float_literals[MAX_FLOAT_LITERALS];
 extern int float_literal_count;
 
 /* ================================================================
@@ -421,7 +434,7 @@ extern void error_at(int line, const char *format, ...);
 extern void *allocate(size_t size);
 
 /* Add a float literal to the pool, returning its index. */
-extern int add_float_literal(double value);
+extern int add_float_literal(double value, int is_f32);
 
 /* Return a label name (.Lfloat0, .Lfloat1, ...) for a pooled float. */
 extern const char *float_label(int index);

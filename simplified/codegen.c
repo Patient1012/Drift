@@ -176,7 +176,7 @@ Type infer_type(struct ASTNode *node) {
 
     switch (node->type) {
     case NODE_FNUMBER:
-        return TYPE_F64;
+        return node->float_number.is_f32 ? TYPE_F32 : TYPE_F64;
     case NODE_NUMBER:
         return TYPE_I32;
     case NODE_IDENTIFIER:
@@ -195,13 +195,20 @@ Type infer_type(struct ASTNode *node) {
     }
 }
 
-/* A binary operation uses doubles when either operand is a double. */
+/*
+ * Usual arithmetic conversions: f64 wins over f32, and f32 wins over any
+ * integer type. This keeps `f32 + f32` single precision while promoting
+ * `f32 + f64` (or `f32 + 1.5`) to double.
+ */
 Type binary_operand_type(struct ASTNode *node) {
     Type left = infer_type(node->binary.left);
     Type right = infer_type(node->binary.right);
 
-    if (is_float_type(left) || is_float_type(right)) {
+    if (left == TYPE_F64 || right == TYPE_F64) {
         return TYPE_F64;
+    }
+    if (left == TYPE_F32 || right == TYPE_F32) {
+        return TYPE_F32;
     }
     return TYPE_I32;
 }

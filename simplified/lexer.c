@@ -76,12 +76,33 @@ void next_token(void) {
             end++;
         }
 
-        if (source[end] == '.' || source[end] == 'e' || source[end] == 'E') {
+        if (source[end] == '.' || source[end] == 'e' || source[end] == 'E' ||
+            source[end] == 'f' || source[end] == 'F') {
             char *after;
-            token.type = TOK_FNUM;
-            token.double_value = strtod(source + source_position, &after);
-            snprintf(token.name, MAX_NAME, "%g", token.double_value);
-            source_position = (int)(after - source);
+            double value = strtod(source + source_position, &after);
+
+            /* An f/F suffix makes the literal binary32 instead of binary64. */
+            if (*after == 'f' || *after == 'F') {
+                /*
+                 * Reparse with strtof so the decimal value is rounded to
+                 * binary32 once rather than to binary64 and then again to
+                 * binary32.
+                 */
+                float fvalue = strtof(source + source_position, &after);
+                token.type = TOK_FNUM32;
+                token.double_value = (double)fvalue;
+                source_position = (int)(after - source);
+                if (source[source_position] == 'f' ||
+                    source[source_position] == 'F') {
+                    source_position++;
+                }
+                snprintf(token.name, MAX_NAME, "%gf", token.double_value);
+            } else {
+                token.type = TOK_FNUM;
+                token.double_value = value;
+                source_position = (int)(after - source);
+                snprintf(token.name, MAX_NAME, "%g", token.double_value);
+            }
             return;
         }
 
@@ -259,6 +280,7 @@ const char *token_type_name(TokenType type) {
     case TOK_IDENT:  return "identifier";
     case TOK_NUM:    return "number";
     case TOK_FNUM:   return "floating-point number";
+    case TOK_FNUM32: return "32-bit floating-point number";
     case TOK_CHARLIT: return "character literal";
     case TOK_PLUS:   return "+";
     case TOK_MINUS:  return "-";

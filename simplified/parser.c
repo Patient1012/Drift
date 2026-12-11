@@ -96,14 +96,16 @@ void *allocate(size_t size) {
  * Floating-point literals cannot be encoded as immediate operands, so they
  * are gathered here and emitted once as constants after the functions.
  */
-double float_literals[MAX_FLOAT_LITERALS];
+FloatLiteral float_literals[MAX_FLOAT_LITERALS];
 int float_literal_count;
 
-int add_float_literal(double value) {
+int add_float_literal(double value, int is_f32) {
     int i;
 
     for (i = 0; i < float_literal_count; i++) {
-        if (float_literals[i] == value) {
+        /* Compare the bit pattern so +0.0 and -0.0 stay distinct. */
+        if (float_literals[i].is_f32 == is_f32 &&
+            memcmp(&float_literals[i].value, &value, sizeof(value)) == 0) {
             return i;
         }
     }
@@ -112,7 +114,8 @@ int add_float_literal(double value) {
         error("too many floating-point literals");
     }
 
-    float_literals[float_literal_count] = value;
+    float_literals[float_literal_count].value = value;
+    float_literals[float_literal_count].is_f32 = is_f32;
     return float_literal_count++;
 }
 
@@ -127,11 +130,11 @@ const char *float_label(int index) {
  * ================================================================ */
 
 int is_float_type(Type type) {
-    return type == TYPE_F64;
+    return type == TYPE_F32 || type == TYPE_F64;
 }
 
 int type_size(Type type) {
-    return is_float_type(type) ? 8 : 4;
+    return type == TYPE_F64 ? 8 : 4;
 }
 
 const char *type_name(Type type) {
@@ -141,6 +144,7 @@ const char *type_name(Type type) {
     case TYPE_I16:  return "i16";
     case TYPE_CHAR: return "char";
     case TYPE_BOOL: return "bool";
+    case TYPE_F32:  return "f32";
     case TYPE_F64:  return "f64";
     }
     return "unknown type";
@@ -170,9 +174,9 @@ Type parse_type(void) {
     case TOK_I16:  type = TYPE_I16; break;
     case TOK_CHAR: type = TYPE_CHAR; break;
     case TOK_BOOL: type = TYPE_BOOL; break;
+    case TOK_F32:  type = TYPE_F32; break;
     case TOK_F64:  type = TYPE_F64; break;
     case TOK_I64:
-    case TOK_F32:
     case TOK_STR:
         error("type '%s' is not supported yet", token.name);
         break;
@@ -223,9 +227,10 @@ struct ASTNode *parse_primary(void) {
         return node;
     }
 
-    if (token.type == TOK_FNUM) {
+    if (token.type == TOK_FNUM || token.type == TOK_FNUM32) {
         struct ASTNode *node = new_node(NODE_FNUMBER);
         node->float_number.value = token.double_value;
+        node->float_number.is_f32 = token.type == TOK_FNUM32;
         next_token();
         return node;
     }
@@ -310,17 +315,29 @@ struct ASTNode *parse_primary(void) {
     return NULL;
 }
 
-/* Unary minus is represented as "0 - value". This keeps the AST small. */
+/*
+ * Unary minus is represented as "0 - value". A minus directly in front of a
+ * floating-point literal is folded into the literal so that negative zero
+ * keeps its sign and the exact bit pattern is emitted by the backends.
+ */
 struct ASTNode *parse_unary(void) {
     if (token.type == TOK_MINUS) {
+        struct ASTNode *operand;
         struct ASTNode *node;
+
         next_token();
+        operand = parse_primary();
+        if (operand->type == NODE_FNUMBER) {
+            operand->float_number.value = -operand->float_number.value;
+            return operand;
+        }
 
         node = new_node(NODE_BINARY);
+        node->line = operand->line;
         node->binary.op = TOK_MINUS;
         node->binary.left = new_node(NODE_NUMBER);
         node->binary.left->number.value = 0;
-        node->binary.right = parse_primary();
+        node->binary.right = operand;
         return node;
     }
 
@@ -551,8 +568,8 @@ struct ASTNode *parse_statement(void) {
     }
 
     if (token.type == TOK_I8 || token.type == TOK_I16 || token.type == TOK_I32 ||
-        token.type == TOK_I64 || token.type == TOK_CHAR || token.type == TOK_F64 ||
-        token.type == TOK_BOOL) {
+        token.type == TOK_I64 || token.type == TOK_CHAR || token.type == TOK_F32 ||
+        token.type == TOK_F64 || token.type == TOK_BOOL) {
         struct ASTNode *node;
         Type type = parse_type();
 

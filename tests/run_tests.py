@@ -51,11 +51,34 @@ def program_exit(code):
 def program_with_float():
     return (
         "i32 main() {\n"
+        "    f32 small = 1.5f;\n"
         "    f64 value = 1.5;\n"
-        "    if (value > 1.0) {\n"
-        "        return 3;\n"
+        "    if (small > 1.0f) {\n"
+        "        if (value > 1.0) {\n"
+        "            return 3;\n"
+        "        }\n"
         "    }\n"
         "    return 4;\n"
+        "}\n"
+    )
+
+
+def program_with_f32_semantics():
+    return (
+        "f32 half(f32 x) {\n"
+        "    return x / 2.0f;\n"
+        "}\n"
+        "i32 main() {\n"
+        "    f32 rounded = 16777217.0f;\n"
+        "    if (rounded != 16777216.0f) { return 1; }\n"
+        "    if (half(9.0f) != 4.5f) { return 2; }\n"
+        "    f64 wide = 16777217.0;\n"
+        "    f32 narrow = 16777217.0f;\n"
+        "    if (wide == narrow) { return 3; }\n"
+        "    f32 nan = 0.0f / 0.0f;\n"
+        "    if (nan == nan) { return 4; }\n"
+        "    if (nan != nan) { return 42; }\n"
+        "    return 5;\n"
         "}\n"
     )
 
@@ -268,6 +291,91 @@ class DriftTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("bad.drf:2:", result.stderr)
         self.assertIn("undefined variable 'missing'", result.stderr)
+
+    # ------------------------------------------------------------------
+    # f32 / binary32
+    # ------------------------------------------------------------------
+
+    def test_f32_binary32_semantics(self):
+        source = self.directory / "f32.drf"
+        write(source, program_with_f32_semantics())
+        result = tool("run", source, cwd=self.directory)
+        self.assertEqual(result.returncode, 42, result.stderr)
+
+    def test_f32_literals_round_directly_to_binary32(self):
+        # This decimal is just below the midpoint between 0x3f800001 and
+        # 0x3f800002. Rounding through binary64 first would land exactly on
+        # the midpoint and then round up; correct binary32 rounding goes down.
+        source = self.directory / "f32_rounding.drf"
+        write(
+            source,
+            "i32 main() {\n"
+            "    f32 x = 1.000000178813934326171874f;\n"
+            "    f32 lower = 1.00000011920928955078125f;\n"
+            "    f32 upper = 1.0000002384185791015625f;\n"
+            "    if (x == lower) { return 42; }\n"
+            "    if (x == upper) { return 7; }\n"
+            "    return 1;\n"
+            "}\n",
+        )
+        result = tool("run", source, cwd=self.directory)
+        self.assertEqual(result.returncode, 42, result.stderr)
+
+    def test_f32_literal_suffixes(self):
+        source = self.directory / "literals.drf"
+        write(
+            source,
+            "i32 main() {\n"
+            "    f32 a = .5f;\n"
+            "    f32 b = 2e3F;\n"
+            "    f32 c = 1f;\n"
+            "    if (a == 0.5f) {\n"
+            "        if (b == 2000.0f) {\n"
+            "            if (c == 1.0f) {\n"
+            "                return 42;\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "    return 7;\n"
+            "}\n",
+        )
+        result = tool("run", source, cwd=self.directory)
+        self.assertEqual(result.returncode, 42, result.stderr)
+
+    def test_f32_assembly_uses_single_precision(self):
+        source = self.directory / "f32_asm.drf"
+        write(
+            source,
+            "i32 main() {\n"
+            "    f32 a = 1.5f;\n"
+            "    f32 b = 2.5f;\n"
+            "    f32 c = a + b;\n"
+            "    if (c > 1.0f) { return 0; }\n"
+            "    return 1;\n"
+            "}\n",
+        )
+
+        cases = {
+            ("linux", "x86_64"): ["addss", "movss", ".long 0x"],
+            ("linux", "arm64"): ["fadd s0, s0, s1", "fmov s0, w0", "str s0"],
+        }
+        for (target_os, target_arch), expected in cases.items():
+            output = self.directory / ("%s-%s-f32.s" % (target_os, target_arch))
+            result = tool(
+                "emit-asm",
+                source,
+                "-o",
+                output,
+                "--target-os",
+                target_os,
+                "--target-arch",
+                target_arch,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            text = " ".join(output.read_text(encoding="utf-8").split())
+            for fragment in expected:
+                self.assertIn(fragment, text,
+                              "%s/%s missing %s" % (target_os, target_arch, fragment))
 
     # ------------------------------------------------------------------
     # Configuration

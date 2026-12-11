@@ -1,4 +1,4 @@
-// A program that exercises i16, f64 and C-style char. Expected exit: 42.
+// A program that exercises i16, f32, f64 and C-style char. Expected exit: 42.
 
 i16 narrow() {
     i16 x = 32767;
@@ -12,6 +12,10 @@ i16 add(i16 a, i16 b) {
 
 f64 half(f64 x) {
     return x / 2.0;
+}
+
+f32 half32(f32 x) {
+    return x / 2.0f;
 }
 
 f64 mix(i16 a, f64 b, char c, i32 d) {
@@ -46,6 +50,15 @@ i32 main() {
 
     char high = 200;        // signed char stores the low byte, then sign-extends
     if (high != -56) { return 10; }
+
+    if (half32(9.0f) != 4.5f) { return 11; }
+
+    f32 rounded = 16777217.0f;  // binary32 has 24 significand bits
+    if (rounded != 16777216.0f) { return 12; }
+
+    f32 narrow = 1.5f;
+    f64 widened = narrow;
+    if (widened != 1.5) { return 13; }
 
     return 42;
 }

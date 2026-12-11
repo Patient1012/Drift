@@ -300,13 +300,38 @@ Supported types:
 - `i32` — 32-bit signed integer
 - `i16` — 16-bit signed integer (sign-extended on load, truncated on store)
 - `char` — signed C-style 8-bit character
-- `f64` — 64-bit IEEE double
+- `f32` — 32-bit IEEE 754 binary32
+- `f64` — 64-bit IEEE 754 binary64 (C `double`)
 
 Supported: `+ - * /`, `< > == !=`, integer, floating-point (`1.5`, `2e3`) and
 character (`'A'`, `'\n'`) literals, variables, assignment, `if`/`else`,
-`while` loops, `for` loops, functions, parameters, calls and recursion. Mixed
-integer/`f64` expressions convert the integer operand to a double. Narrow
+`while` loops, `for` loops, functions, parameters, calls and recursion. Narrow
 integers are stored at their declared width but arithmetic is done at 32 bits.
+
+### Floating point
+
+Floating-point literals without a suffix are `f64` (`1.5`, `2e3`, `.5`).
+Appending `f` or `F` makes a binary32 literal: `1.5f`, `2e3F`, `1f`.
+
+Arithmetic follows the usual conversions:
+
+- `f64` wins over `f32`
+- `f32` wins over integer operands
+- integer-only expressions stay `i32`
+
+So `f32 + f32` uses single-precision `addss`/`fadd s`, while `f32 + f64` (or
+`f32 + 1.5`) promotes to binary64. Assignment, arguments, parameters, returns
+and comparisons insert the needed conversions. Conditions still convert to
+`i32`, so `if (0.5f)` is false.
+
+Both floating types are stored and passed at their declared width. `f32`
+locals use 4-byte slots and `f64` locals use 8-byte slots. NaN comparisons
+follow IEEE 754 (`x == x` is false when `x` is NaN), and `1.0f / 0.0f` produces
+infinity.
+
+There are no `NaN` or `Infinity` literal keywords and no casts, rounding-mode
+control, or math library. As with the rest of the language, there is no full
+type checker; conversions are inserted automatically.
 
 ### `while` loops
 
@@ -341,11 +366,11 @@ initializer declares the loop counter. Its type is optional:
 
 The update is typically an assignment such as `i = i + 1`.
 
-There are no pointers, strings, casts, or unsigned types. `i8`, `i64`,
-`f32`, and `str` are reserved but not implemented yet.
+There are no pointers, strings, casts, or unsigned types. `i8`, `i64`, and
+`str` are reserved but not implemented yet.
 
-See `types.drf` for a program that exercises all four implemented types; it
-should exit with code `42`.
+See `types.drf` for a program that exercises the integer, character, `f32`,
+and `f64` paths; it should exit with code `42`.
 
 ## Reading order
 

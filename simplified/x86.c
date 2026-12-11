@@ -40,24 +40,39 @@ static Type current_return_type;
 static void generate_x86_expression(struct ASTNode *node, Type wanted);
 static void generate_x86_statement(struct ASTNode *node);
 
-/* Integer results live in eax; double results live in xmm0. */
-static void emit_x86_convert_result(int result_is_float, Type wanted) {
-    if (result_is_float == is_float_type(wanted)) {
+/* Integer results live in eax; float results live in xmm0. */
+static void emit_x86_convert(Type from, Type to) {
+    if (from == to) {
         return;
     }
 
-    if (is_float_type(wanted)) {
-        emit("    cvtsi2sd xmm0, eax");
-    } else {
-        emit("    cvttsd2si eax, xmm0");
+    if (from == TYPE_F32 && to == TYPE_F64) {
+        emit("    cvtss2sd xmm0, xmm0");
+    } else if (from == TYPE_F64 && to == TYPE_F32) {
+        emit("    cvtsd2ss xmm0, xmm0");
+    } else if (is_float_type(from)) {
+        if (from == TYPE_F32) {
+            emit("    cvttss2si eax, xmm0");
+        } else {
+            emit("    cvttsd2si eax, xmm0");
+        }
+    } else if (is_float_type(to)) {
+        if (to == TYPE_F32) {
+            emit("    cvtsi2ss xmm0, eax");
+        } else {
+            emit("    cvtsi2sd xmm0, eax");
+        }
     }
 }
 
-/* Load a local into eax (or xmm0 for f64), sign-extending narrow types. */
+/* Load a local into eax (or xmm0 for floats), sign-extending narrow types. */
 static void emit_x86_load_local(struct Local *local, Type wanted) {
     switch (local->type) {
     case TYPE_F64:
         emit("    movsd   xmm0, QWORD PTR [rbp-%d]", local->offset);
+        break;
+    case TYPE_F32:
+        emit("    movss   xmm0, DWORD PTR [rbp-%d]", local->offset);
         break;
     case TYPE_I16:
         emit("    movsx   eax, WORD PTR [rbp-%d]", local->offset);
@@ -70,7 +85,7 @@ static void emit_x86_load_local(struct Local *local, Type wanted) {
         break;
     }
 
-    emit_x86_convert_result(local->type == TYPE_F64, wanted);
+    emit_x86_convert(local->type, wanted);
 }
 
 /* Store the low bits of eax/xmm0 according to the variable's type. */
@@ -78,6 +93,9 @@ static void emit_x86_store_local(struct Local *local) {
     switch (local->type) {
     case TYPE_F64:
         emit("    movsd   QWORD PTR [rbp-%d], xmm0", local->offset);
+        break;
+    case TYPE_F32:
+        emit("    movss   DWORD PTR [rbp-%d], xmm0", local->offset);
         break;
     case TYPE_I8:
         emit("    mov     BYTE PTR  [rbp-%d], al", local->offset);
@@ -95,11 +113,15 @@ static void emit_x86_store_local(struct Local *local) {
 }
 
 /*
- * Double comparisons use ucomisd. The parity flag marks unordered (NaN)
- * results, so equality excludes it and inequality includes it.
+ * Float comparisons use ucomiss/ucomisd. The parity flag marks unordered
+ * (NaN) results, so equality excludes it and inequality includes it.
  */
-static void emit_x86_float_compare(TokenType op) {
-    emit("    ucomisd xmm0, xmm1");
+static void emit_x86_float_compare(TokenType op, Type float_type) {
+    if (float_type == TYPE_F32) {
+        emit("    ucomiss xmm0, xmm1");
+    } else {
+        emit("    ucomisd xmm0, xmm1");
+    }
 
     switch (op) {
     case TOK_LT:
@@ -136,14 +158,25 @@ static void generate_x86_expression(struct ASTNode *node, Type wanted) {
     switch (node->type) {
     case NODE_NUMBER:
         emit("    mov     eax, %d", node->number.value);
-        emit_x86_convert_result(0, wanted);
+        emit_x86_convert(TYPE_I32, wanted);
         break;
 
-    case NODE_FNUMBER:
-        emit("    movsd   xmm0, QWORD PTR [rip + %s]",
-             float_label(add_float_literal(node->float_number.value)));
-        emit_x86_convert_result(1, wanted);
+    case NODE_FNUMBER: {
+        Type literal_type =
+            node->float_number.is_f32 ? TYPE_F32 : TYPE_F64;
+        int index = add_float_literal(node->float_number.value,
+                                      node->float_number.is_f32);
+
+        if (literal_type == TYPE_F32) {
+            emit("    movss   xmm0, DWORD PTR [rip + %s]",
+                 float_label(index));
+        } else {
+            emit("    movsd   xmm0, QWORD PTR [rip + %s]",
+                 float_label(index));
+        }
+        emit_x86_convert(literal_type, wanted);
         break;
+    }
 
     case NODE_IDENTIFIER: {
         struct Local *local = find_local(node->identifier.name);
@@ -158,16 +191,21 @@ static void generate_x86_expression(struct ASTNode *node, Type wanted) {
     case NODE_BINARY: {
         Type operand_type = binary_operand_type(node);
         int operands_are_float = is_float_type(operand_type);
-        int result_is_float;
+        Type result_type;
 
         /*
          * Evaluate left, save it, evaluate right, then bring left back.
-         * Floating-point values are saved as eight bytes on the stack.
+         * Floating-point values are saved in an eight-byte stack slot; f32
+         * only uses the low four bytes.
          */
         generate_x86_expression(node->binary.left, operand_type);
         if (operands_are_float) {
             emit("    sub     rsp, 8");
-            emit("    movsd   QWORD PTR [rsp], xmm0");
+            if (operand_type == TYPE_F32) {
+                emit("    movss   DWORD PTR [rsp], xmm0");
+            } else {
+                emit("    movsd   QWORD PTR [rsp], xmm0");
+            }
         } else {
             emit("    push    rax");
         }
@@ -175,8 +213,13 @@ static void generate_x86_expression(struct ASTNode *node, Type wanted) {
         generate_x86_expression(node->binary.right, operand_type);
         if (operands_are_float) {
             /* Keep right in xmm1 and restore left into xmm0. */
-            emit("    movsd   xmm1, xmm0");
-            emit("    movsd   xmm0, QWORD PTR [rsp]");
+            if (operand_type == TYPE_F32) {
+                emit("    movss   xmm1, xmm0");
+                emit("    movss   xmm0, DWORD PTR [rsp]");
+            } else {
+                emit("    movsd   xmm1, xmm0");
+                emit("    movsd   xmm0, QWORD PTR [rsp]");
+            }
             emit("    add     rsp, 8");
         } else {
             emit("    mov     ecx, eax");
@@ -185,7 +228,7 @@ static void generate_x86_expression(struct ASTNode *node, Type wanted) {
 
         if (is_comparison_op(node->binary.op)) {
             if (operands_are_float) {
-                emit_x86_float_compare(node->binary.op);
+                emit_x86_float_compare(node->binary.op, operand_type);
             } else {
                 switch (node->binary.op) {
                 case TOK_LT:
@@ -212,32 +255,40 @@ static void generate_x86_expression(struct ASTNode *node, Type wanted) {
                     error("unknown comparison operator");
                 }
             }
-            result_is_float = 0;
+            result_type = TYPE_I32;
         } else {
             switch (node->binary.op) {
             case TOK_PLUS:
-                if (operands_are_float) {
+                if (operand_type == TYPE_F32) {
+                    emit("    addss   xmm0, xmm1");
+                } else if (operand_type == TYPE_F64) {
                     emit("    addsd   xmm0, xmm1");
                 } else {
                     emit("    add     eax, ecx");
                 }
                 break;
             case TOK_MINUS:
-                if (operands_are_float) {
+                if (operand_type == TYPE_F32) {
+                    emit("    subss   xmm0, xmm1");
+                } else if (operand_type == TYPE_F64) {
                     emit("    subsd   xmm0, xmm1");
                 } else {
                     emit("    sub     eax, ecx");
                 }
                 break;
             case TOK_STAR:
-                if (operands_are_float) {
+                if (operand_type == TYPE_F32) {
+                    emit("    mulss   xmm0, xmm1");
+                } else if (operand_type == TYPE_F64) {
                     emit("    mulsd   xmm0, xmm1");
                 } else {
                     emit("    imul    eax, ecx");
                 }
                 break;
             case TOK_SLASH:
-                if (operands_are_float) {
+                if (operand_type == TYPE_F32) {
+                    emit("    divss   xmm0, xmm1");
+                } else if (operand_type == TYPE_F64) {
                     emit("    divsd   xmm0, xmm1");
                 } else {
                     emit("    cdq");
@@ -247,10 +298,10 @@ static void generate_x86_expression(struct ASTNode *node, Type wanted) {
             default:
                 error("unknown binary operator");
             }
-            result_is_float = operands_are_float;
+            result_type = operand_type;
         }
 
-        emit_x86_convert_result(result_is_float, wanted);
+        emit_x86_convert(result_type, wanted);
         break;
     }
 
@@ -274,7 +325,11 @@ static void generate_x86_expression(struct ASTNode *node, Type wanted) {
             generate_x86_expression(node->call.arguments[i], argument_type);
             if (is_float_type(argument_type)) {
                 emit("    sub     rsp, 8");
-                emit("    movsd   QWORD PTR [rsp], xmm0");
+                if (argument_type == TYPE_F32) {
+                    emit("    movss   DWORD PTR [rsp], xmm0");
+                } else {
+                    emit("    movsd   QWORD PTR [rsp], xmm0");
+                }
             } else {
                 emit("    push    rax");
             }
@@ -285,7 +340,14 @@ static void generate_x86_expression(struct ASTNode *node, Type wanted) {
 
             if (is_float_type(argument_type)) {
                 if (float_index < 8) {
-                    emit("    movsd   xmm%d, QWORD PTR [rsp]", float_index++);
+                    if (argument_type == TYPE_F32) {
+                        emit("    movss   xmm%d, DWORD PTR [rsp]",
+                             float_index);
+                    } else {
+                        emit("    movsd   xmm%d, QWORD PTR [rsp]",
+                             float_index);
+                    }
+                    float_index++;
                 }
                 emit("    add     rsp, 8");
             } else {
@@ -300,7 +362,7 @@ static void generate_x86_expression(struct ASTNode *node, Type wanted) {
 
         emit("    xor     eax, eax");
         emit("    call    %s", platform_symbol(node->call.name));
-        emit_x86_convert_result(is_float_type(return_type), wanted);
+        emit_x86_convert(return_type, wanted);
         break;
     }
 
@@ -320,6 +382,9 @@ static void generate_x86_statement(struct ASTNode *node) {
             emit("    movsx   eax, ax");
         } else if (current_return_type == TYPE_CHAR) {
             emit("    movsx   eax, al");
+        } else if (current_return_type == TYPE_F32) {
+            /* Keep eax populated for main/exit-code compatibility. */
+            emit("    cvttss2si eax, xmm0");
         } else if (current_return_type == TYPE_F64) {
             emit("    cvttsd2si eax, xmm0");
         }
@@ -486,8 +551,14 @@ static void generate_x86_function(struct ASTNode *function) {
 
         if (is_float_type(type)) {
             if (float_index < 8) {
-                emit("    movsd   QWORD PTR [rbp-%d], xmm%d",
-                     locals[i].offset, float_index++);
+                if (type == TYPE_F32) {
+                    emit("    movss   DWORD PTR [rbp-%d], xmm%d",
+                         locals[i].offset, float_index);
+                } else {
+                    emit("    movsd   QWORD PTR [rbp-%d], xmm%d",
+                         locals[i].offset, float_index);
+                }
+                float_index++;
             }
         } else if (integer_index < 6) {
             switch (type) {
@@ -538,7 +609,16 @@ void generate_x86_program(struct ASTNode *program) {
         emit("    .p2align 3");
         for (i = 0; i < float_literal_count; i++) {
             emit("%s:", float_label(i));
-            emit("    .double %.17g", float_literals[i]);
+            if (float_literals[i].is_f32) {
+                float value = (float)float_literals[i].value;
+                uint32_t bits;
+                memcpy(&bits, &value, sizeof(bits));
+                emit("    .long 0x%08x", (unsigned)bits);
+            } else {
+                uint64_t bits;
+                memcpy(&bits, &float_literals[i].value, sizeof(bits));
+                emit("    .quad 0x%016llx", (unsigned long long)bits);
+            }
         }
     }
 
