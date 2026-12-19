@@ -353,6 +353,8 @@ void next_token(void) {
         case ';': token.type = TOK_SEMI;   return;
         case ',': token.type = TOK_COMMA;  return;
         case '.': token.type = TOK_DOT;    return;
+        case '&': token.type = TOK_AMP;    return;
+        case '!': token.type = TOK_BANG;   return;
         default:
             error("unexpected character '%c'", character);
         }
@@ -401,6 +403,8 @@ const char *token_type_name(DriftTokenType type) {
     case TOK_RBRACE: return "}";
     case TOK_SEMI:   return ";";
     case TOK_COMMA:  return ",";
+    case TOK_AMP:    return "&";
+    case TOK_BANG:   return "!";
     case TOK_EOF:    return "end of file";
     }
     return "unknown token";
@@ -428,11 +432,33 @@ LexerState save_lexer(void) {
     state.position = source_position;
     state.line = current_line;
     state.token = token;
+    state.token.name = NULL;
+    if (token.name) {
+        size_t n = strlen(token.name) + 1;
+        state.token.name = (char *)malloc(n);
+        if (state.token.name) {
+            memcpy(state.token.name, token.name, n);
+        }
+    }
     return state;
 }
 
 void restore_lexer(LexerState state) {
     source_position = state.position;
     current_line = state.line;
+    if (token.name) {
+        free(token.name);
+        token.name = NULL;
+    }
     token = state.token;
+    token.name = NULL;
+    if (state.token.name) {
+        size_t n = strlen(state.token.name) + 1;
+        token.name = (char *)malloc(n);
+        if (token.name) {
+            memcpy(token.name, state.token.name, n);
+        }
+    }
+    free(state.token.name);
+    state.token.name = NULL;
 }

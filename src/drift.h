@@ -106,6 +106,8 @@ typedef enum {
     TOK_RBRACE,
     TOK_SEMI,
     TOK_COMMA,
+    TOK_AMP,     /* & address-of */
+    TOK_BANG,    /* ! heap allocation marker (type suffix) */
 
     TOK_EOF
 } DriftTokenType;
@@ -163,8 +165,16 @@ typedef enum {
     TYPE_F64
 } Type;
 
+typedef struct {
+    Type base;
+    int pointer_depth;
+    int is_heap;
+} TypeSpec;
+
 extern int is_float_type(Type type);
+extern int is_pointer_like(int pointer_depth, int is_heap);
 extern int type_size(Type type);
+extern int type_desc_size(Type type, int pointer_depth);
 extern const char *type_name(Type type);
 
 /*
@@ -172,6 +182,7 @@ extern const char *type_name(Type type);
  * parser.c.
  */
 extern Type parse_type(void);
+extern TypeSpec parse_type_spec(void);
 
 /*
  * Return true when the token is one of the type keywords that can start a
@@ -206,7 +217,10 @@ typedef enum {
     NODE_FNUMBER,               /* a floating-point literal */
     NODE_STRING,                /* a string literal */
     NODE_IDENTIFIER,            /* a variable name */
-    NODE_EXPRESSION_STATEMENT   /* expression; */
+    NODE_EXPRESSION_STATEMENT,  /* expression; */
+    NODE_ADDR,                  /* &name (address-of) */
+    NODE_DEREF,                 /* *expr (pointer dereference) */
+    NODE_DEREF_ASSIGN           /* *expr = expr; */
 } NodeType;
 
 struct ASTNode;
@@ -234,9 +248,13 @@ struct ASTNode {
             char name[MAX_NAME];
             char **parameters;        /* dynamically allocated array of char* */
             Type *parameter_types;    /* dynamically allocated array */
+            int *parameter_pointer_depths;
+            int *parameter_is_heap;
             int parameter_count;
             int parameter_capacity;
             Type return_type;
+            int return_pointer_depth;
+            int return_is_heap;
             struct ASTNode *body;
         } function;
 
@@ -285,6 +303,8 @@ struct ASTNode {
         struct {
             char name[MAX_NAME];
             Type type;
+            int pointer_depth;
+            int is_heap; /* owning heap allocation via ! */
             struct ASTNode *initializer;
         } var_decl;
 
@@ -357,6 +377,17 @@ struct ASTNode {
         struct {
             struct ASTNode *expression;
         } expression_statement;
+
+        /* NODE_ADDR / NODE_DEREF */
+        struct {
+            struct ASTNode *operand;
+        } unary;
+
+        /* NODE_DEREF_ASSIGN: *target = expression; */
+        struct {
+            struct ASTNode *target;
+            struct ASTNode *expression;
+        } deref_assign;
     };
 };
 
@@ -446,6 +477,8 @@ extern void emit_elf_notes(void);
 typedef struct Local {
     char name[MAX_NAME];
     Type type;
+    int pointer_depth; /* 0 = scalar, 1 = T*, 2 = T** ... */
+    int is_heap;       /* 1 if declared with ! (owning heap allocation) */
     int offset;
 } Local;
 
@@ -509,6 +542,12 @@ extern void skip_whitespace(void);
 extern void next_token(void);
 
 /* ================================================================
+ * SEMANTIC / OWNERSHIP ANALYSIS
+ * ================================================================ */
+
+extern void analyze_program(struct ASTNode *program);
+
+/* ================================================================
  * PARSER
  * ================================================================ */
 
@@ -536,6 +575,7 @@ extern Local *find_local(const char *name);
  * i32/i16 and char each use a 4-byte slot; f64 uses an 8-byte slot.
  */
 extern Local *add_local(const char *name, Type type);
+extern Local *add_local_desc(const char *name, Type type, int pointer_depth, int is_heap);
 
 /* Find a function declaration so its signature can be used at call sites. */
 extern struct ASTNode *find_function(const char *name);

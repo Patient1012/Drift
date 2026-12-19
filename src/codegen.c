@@ -137,7 +137,11 @@ struct Local *find_local(const char *name) {
  * to 8 bytes. The total frame is aligned to 16 bytes later.
  */
 struct Local *add_local(const char *name, Type type) {
-    int size = type_size(type);
+    return add_local_desc(name, type, 0, 0);
+}
+
+struct Local *add_local_desc(const char *name, Type type, int pointer_depth, int is_heap) {
+    int size = type_desc_size(type, pointer_depth);
 
     if (local_count >= local_capacity) {
         grow_locals();
@@ -147,6 +151,8 @@ struct Local *add_local(const char *name, Type type) {
     frame_size += size;
     strcpy(locals[local_count].name, name);
     locals[local_count].type = type;
+    locals[local_count].pointer_depth = pointer_depth;
+    locals[local_count].is_heap = is_heap;
     locals[local_count].offset = frame_size;
     local_count++;
     return &locals[local_count - 1];
@@ -228,14 +234,32 @@ Type infer_type(struct ASTNode *node) {
         /* A qualified identifier resolves to the bare name's type. */
         function = find_function(node->namespace_access.name);
         return function ? function->function.return_type : TYPE_I32;
-    case NODE_CALL:
+    case NODE_CALL: {
+        /* move() returns the same type as its argument */
+        if (strcmp(node->call.name, "move") == 0 && node->call.argument_count == 1) {
+            return infer_type(node->call.arguments[0]);
+        }
         function = find_function(node->call.name);
         return function ? function->function.return_type : TYPE_I32;
+    }
     case NODE_BINARY:
         if (is_comparison_op(node->binary.op)) {
             return TYPE_I32;
         }
         return binary_operand_type(node);
+    case NODE_ADDR:
+        /* address yields a pointer; represented as 8-byte value */
+        return TYPE_STR; /* reuse 8-byte slot/type in codegen paths */
+    case NODE_DEREF: {
+        /* best effort: if deref of identifier pointer, return base type */
+        if (node->unary.operand && node->unary.operand->type == NODE_IDENTIFIER) {
+            local = find_local(node->unary.operand->identifier.name);
+            if (local && local->pointer_depth > 0) {
+                return local->type;
+            }
+        }
+        return TYPE_I32;
+    }
     default:
         return TYPE_I32;
     }
@@ -289,7 +313,8 @@ void scan_locals(struct ASTNode *node) {
     }
 
     if (node->type == NODE_VAR_DECL) {
-        add_local(node->var_decl.name, node->var_decl.type);
+        add_local_desc(node->var_decl.name, node->var_decl.type,
+                       node->var_decl.pointer_depth, node->var_decl.is_heap);
     } else if (node->type == NODE_IF) {
         scan_locals(node->if_statement.then_body);
         scan_locals(node->if_statement.else_body);
@@ -328,8 +353,10 @@ int prepare_frame(struct ASTNode *function) {
     frame_size = 0;
 
     for (i = 0; i < function->function.parameter_count; i++) {
-        add_local(function->function.parameters[i],
-                  function->function.parameter_types[i]);
+        add_local_desc(function->function.parameters[i],
+                       function->function.parameter_types[i],
+                       function->function.parameter_pointer_depths[i],
+                       function->function.parameter_is_heap[i]);
     }
 
     scan_locals(function->function.body);
@@ -340,8 +367,10 @@ int prepare_frame(struct ASTNode *function) {
     frame_size = 0;
 
     for (i = 0; i < function->function.parameter_count; i++) {
-        add_local(function->function.parameters[i],
-                  function->function.parameter_types[i]);
+        add_local_desc(function->function.parameters[i],
+                       function->function.parameter_types[i],
+                       function->function.parameter_pointer_depths[i],
+                       function->function.parameter_is_heap[i]);
     }
 
     return aligned_size;

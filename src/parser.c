@@ -192,6 +192,18 @@ int type_size(Type type) {
     return 4;
 }
 
+int type_desc_size(Type type, int pointer_depth) {
+    if (pointer_depth > 0) {
+        return 8;
+    }
+    return type_size(type);
+}
+
+int is_pointer_like(int pointer_depth, int is_heap) {
+    (void)is_heap;
+    return pointer_depth > 0;
+}
+
 const char *type_name(Type type) {
     switch (type) {
     case TYPE_I8:   return "i8";
@@ -222,21 +234,29 @@ int is_type_token(DriftTokenType type) {
  * both backends are accepted; the others are reported as future work.
  */
 Type parse_type(void) {
-    Type type = TYPE_I32;
+    TypeSpec spec = parse_type_spec();
+    return spec.base;
+}
+
+TypeSpec parse_type_spec(void) {
+    TypeSpec spec;
+    spec.base = TYPE_I32;
+    spec.pointer_depth = 0;
+    spec.is_heap = 0;
 
     switch (token.type) {
-    case TOK_I8:   type = TYPE_I8; break;
-    case TOK_I32:  type = TYPE_I32; break;
-    case TOK_I16:  type = TYPE_I16; break;
-    case TOK_CHAR: type = TYPE_CHAR; break;
-    case TOK_BOOL: type = TYPE_BOOL; break;
-    case TOK_F32:  type = TYPE_F32; break;
-    case TOK_F64:  type = TYPE_F64; break;
+    case TOK_I8:   spec.base = TYPE_I8; break;
+    case TOK_I32:  spec.base = TYPE_I32; break;
+    case TOK_I16:  spec.base = TYPE_I16; break;
+    case TOK_CHAR: spec.base = TYPE_CHAR; break;
+    case TOK_BOOL: spec.base = TYPE_BOOL; break;
+    case TOK_F32:  spec.base = TYPE_F32; break;
+    case TOK_F64:  spec.base = TYPE_F64; break;
     case TOK_I64:
         error("type '%s' is not supported yet", token.name);
         break;
     case TOK_STR:
-        type = TYPE_STR;
+        spec.base = TYPE_STR;
         break;
     default:
         error("expected a type but found '%s'", token.name);
@@ -244,7 +264,21 @@ Type parse_type(void) {
     }
 
     next_token();
-    return type;
+
+    /* Heap-owned marker: i32! */
+    if (token.type == TOK_BANG) {
+        spec.is_heap = 1;
+        spec.pointer_depth = 1; /* heap-owned scalar is represented as a pointer */
+        next_token();
+    }
+
+    /* Pointer declarators: i32* p, i32** p */
+    while (token.type == TOK_STAR) {
+        spec.pointer_depth++;
+        next_token();
+    }
+
+    return spec;
 }
 
 /* ================================================================
@@ -268,8 +302,14 @@ struct ASTNode *new_node(NodeType type) {
             INITIAL_PARAMETER_CAPACITY * sizeof(char *));
         node->function.parameter_types = (Type *)allocate(
             INITIAL_PARAMETER_CAPACITY * sizeof(Type));
+        node->function.parameter_pointer_depths = (int *)allocate(
+            INITIAL_PARAMETER_CAPACITY * sizeof(int));
+        node->function.parameter_is_heap = (int *)allocate(
+            INITIAL_PARAMETER_CAPACITY * sizeof(int));
         node->function.parameter_count = 0;
         node->function.parameter_capacity = INITIAL_PARAMETER_CAPACITY;
+        node->function.return_pointer_depth = 0;
+        node->function.return_is_heap = 0;
         break;
     case NODE_BLOCK:
         node->block.statements = (struct ASTNode **)allocate(
@@ -482,7 +522,7 @@ struct ASTNode *parse_unary(void) {
         struct ASTNode *node;
 
         next_token();
-        operand = parse_primary();
+        operand = parse_unary();
         if (operand->type == NODE_FNUMBER) {
             operand->float_number.value = -operand->float_number.value;
             return operand;
@@ -494,6 +534,20 @@ struct ASTNode *parse_unary(void) {
         node->binary.left = new_node(NODE_NUMBER);
         node->binary.left->number.value = 0;
         node->binary.right = operand;
+        return node;
+    }
+
+    if (token.type == TOK_AMP) {
+        struct ASTNode *node = new_node(NODE_ADDR);
+        next_token();
+        node->unary.operand = parse_unary();
+        return node;
+    }
+
+    if (token.type == TOK_STAR) {
+        struct ASTNode *node = new_node(NODE_DEREF);
+        next_token();
+        node->unary.operand = parse_unary();
         return node;
     }
 
@@ -677,7 +731,7 @@ struct ASTNode *parse_statement(void) {
 
         /* Initializer: declare the loop counter. */
         if (is_type_token(token.type)) {
-            Type type = parse_type();
+            TypeSpec spec = parse_type_spec();
             if (token.type != TOK_IDENT) {
                 error("expected a variable name after type");
             }
@@ -687,7 +741,9 @@ struct ASTNode *parse_statement(void) {
                 next_token();
                 expect(TOK_ASSIGN);
                 initializer = new_node(NODE_VAR_DECL);
-                initializer->var_decl.type = type;
+                initializer->var_decl.type = spec.base;
+                initializer->var_decl.pointer_depth = spec.pointer_depth;
+                initializer->var_decl.is_heap = spec.is_heap;
                 strcpy(initializer->var_decl.name, name);
                 initializer->var_decl.initializer = parse_expression();
             }
@@ -749,12 +805,14 @@ struct ASTNode *parse_statement(void) {
         token.type == TOK_I64 || token.type == TOK_CHAR || token.type == TOK_F32 ||
         token.type == TOK_F64 || token.type == TOK_BOOL || token.type == TOK_STR) {
         struct ASTNode *node;
-        Type type = parse_type();
+        TypeSpec spec = parse_type_spec();
 
         node = new_node(NODE_VAR_DECL);
-        node->var_decl.type = type;
+        node->var_decl.type = spec.base;
+        node->var_decl.pointer_depth = spec.pointer_depth;
+        node->var_decl.is_heap = spec.is_heap;
         if (token.type != TOK_IDENT) {
-            error("expected a variable name after '%s'", type_name(type));
+            error("expected a variable name after '%s'", type_name(spec.base));
         }
         strcpy(node->var_decl.name, token.name);
         next_token();
@@ -767,6 +825,27 @@ struct ASTNode *parse_statement(void) {
 
         expect(TOK_SEMI);
         return node;
+    }
+
+    /* Dereference assignment: *ptr = expr; */
+    if (token.type == TOK_STAR) {
+        LexerState saved = save_lexer();
+        struct ASTNode *target = NULL;
+        /* Try to parse a dereference target */
+        if (token.type == TOK_STAR) {
+            next_token();
+            target = parse_unary();
+            /* We parsed *target as unary; target is the operand. */
+        }
+        if (target && token.type == TOK_ASSIGN) {
+            struct ASTNode *node = new_node(NODE_DEREF_ASSIGN);
+            node->deref_assign.target = target;
+            next_token();
+            node->deref_assign.expression = parse_expression();
+            expect(TOK_SEMI);
+            return node;
+        }
+        restore_lexer(saved);
     }
 
     /*
@@ -883,19 +962,31 @@ static void grow_parameters(struct ASTNode *node) {
     Type *grown_types = (Type *)realloc(
         node->function.parameter_types,
         (size_t)new_cap * sizeof(Type));
-    if (!grown_names || !grown_types) {
+    int *grown_depths = (int *)realloc(
+        node->function.parameter_pointer_depths,
+        (size_t)new_cap * sizeof(int));
+    int *grown_heap = (int *)realloc(
+        node->function.parameter_is_heap,
+        (size_t)new_cap * sizeof(int));
+    if (!grown_names || !grown_types || !grown_depths || !grown_heap) {
         error("out of memory");
     }
     node->function.parameters = grown_names;
     node->function.parameter_types = grown_types;
+    node->function.parameter_pointer_depths = grown_depths;
+    node->function.parameter_is_heap = grown_heap;
     node->function.parameter_capacity = new_cap;
 }
 
 struct ASTNode *parse_function(void) {
     struct ASTNode *node;
+    TypeSpec ret;
 
     node = new_node(NODE_FUNCTION);
-    node->function.return_type = parse_type();
+    ret = parse_type_spec();
+    node->function.return_type = ret.base;
+    node->function.return_pointer_depth = ret.pointer_depth;
+    node->function.return_is_heap = ret.is_heap;
     if (token.type != TOK_IDENT) {
         error("expected a function name");
     }
@@ -907,11 +998,14 @@ struct ASTNode *parse_function(void) {
 
     if (token.type != TOK_RPAREN) {
         for (;;) {
+            TypeSpec pspec;
             if (node->function.parameter_count >= node->function.parameter_capacity) {
                 grow_parameters(node);
             }
-            node->function.parameter_types[node->function.parameter_count] =
-                parse_type();
+            pspec = parse_type_spec();
+            node->function.parameter_types[node->function.parameter_count] = pspec.base;
+            node->function.parameter_pointer_depths[node->function.parameter_count] = pspec.pointer_depth;
+            node->function.parameter_is_heap[node->function.parameter_count] = pspec.is_heap;
             if (token.type != TOK_IDENT) {
                 error("expected a parameter name");
             }
@@ -922,8 +1016,7 @@ struct ASTNode *parse_function(void) {
                     error("out of memory");
                 }
                 memcpy(pname, token.name, namelen);
-                node->function.parameters[node->function.parameter_count] =
-                    pname;
+                node->function.parameters[node->function.parameter_count] = pname;
             }
             node->function.parameter_count++;
             next_token();

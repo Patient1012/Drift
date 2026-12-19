@@ -564,6 +564,9 @@ static int compile_to_assembly(const char *input_path, const char *output_path) 
         }
     }
 
+    /* Ownership/lifetime checks (compile-time). */
+    analyze_program(program);
+
     if (target_arch == TARGET_X86_64) {
         generate_x86_program(program);
     } else {

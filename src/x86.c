@@ -67,6 +67,10 @@ static void emit_x86_convert(Type from, Type to) {
 
 /* Load a local into eax (or xmm0 for floats), sign-extending narrow types. */
 static void emit_x86_load_local(struct Local *local, Type wanted) {
+    if (local->pointer_depth > 0) {
+        emit("    mov     rax, QWORD PTR [rbp-%d]", local->offset);
+        return;
+    }
     switch (local->type) {
     case TYPE_F64:
         emit("    movsd   xmm0, QWORD PTR [rbp-%d]", local->offset);
@@ -94,6 +98,10 @@ static void emit_x86_load_local(struct Local *local, Type wanted) {
 
 /* Store the low bits of eax/xmm0 according to the variable's type. */
 static void emit_x86_store_local(struct Local *local) {
+    if (local->pointer_depth > 0) {
+        emit("    mov     QWORD PTR [rbp-%d], rax", local->offset);
+        return;
+    }
     switch (local->type) {
     case TYPE_F64:
         emit("    movsd   QWORD PTR [rbp-%d], xmm0", local->offset);
@@ -210,6 +218,62 @@ static void generate_x86_expression(struct ASTNode *node, Type wanted) {
                      node->namespace_access.name);
         }
         emit_x86_load_local(local, wanted);
+        break;
+    }
+
+    case NODE_ADDR: {
+        /* address-of: only locals supported */
+        if (node->unary.operand->type == NODE_IDENTIFIER) {
+            struct Local *local = find_local(node->unary.operand->identifier.name);
+            if (!local) {
+                error_at(node->line, "undefined variable '%s'",
+                         node->unary.operand->identifier.name);
+            }
+            emit("    lea     rax, [rbp-%d]", local->offset);
+        } else {
+            error_at(node->line, "address-of requires a local variable");
+        }
+        break;
+    }
+
+    case NODE_DEREF: {
+        /* evaluate pointer then load through it */
+        struct Local *local = NULL;
+        generate_x86_expression(node->unary.operand, TYPE_I32);
+        /* rax holds pointer */
+        if (node->unary.operand->type == NODE_IDENTIFIER) {
+            local = find_local(node->unary.operand->identifier.name);
+        }
+        if (local && local->pointer_depth == 1) {
+            switch (local->type) {
+            case TYPE_I8:
+            case TYPE_CHAR:
+            case TYPE_BOOL:
+                emit("    movsx   eax, BYTE PTR [rax]");
+                break;
+            case TYPE_I16:
+                emit("    movsx   eax, WORD PTR [rax]");
+                break;
+            case TYPE_F32:
+                emit("    movss   xmm0, DWORD PTR [rax]");
+                break;
+            case TYPE_F64:
+                emit("    movsd   xmm0, QWORD PTR [rax]");
+                break;
+            case TYPE_STR:
+                emit("    mov     rax, QWORD PTR [rax]");
+                break;
+            default:
+                emit("    mov     eax, DWORD PTR [rax]");
+                break;
+            }
+        } else if (local && local->pointer_depth > 1) {
+            emit("    mov     rax, QWORD PTR [rax]");
+        } else {
+            /* fallback: load 32-bit */
+            emit("    mov     eax, DWORD PTR [rax]");
+        }
+        (void)wanted;
         break;
     }
 
@@ -340,6 +404,25 @@ static void generate_x86_expression(struct ASTNode *node, Type wanted) {
         int float_index = 0;
         int i;
 
+        if (strcmp(node->call.name, "move") == 0) {
+            if (node->call.argument_count != 1) {
+                error_at(node->line, "move() expects exactly one argument");
+            }
+            generate_x86_expression(node->call.arguments[0], TYPE_I32);
+            break;
+        }
+
+        if (strcmp(node->call.name, "free") == 0) {
+            if (node->call.argument_count != 1) {
+                error_at(node->line, "free() expects exactly one argument");
+            }
+            generate_x86_expression(node->call.arguments[0], TYPE_I32);
+            emit("    mov     rdi, rax");
+            emit("    xor     eax, eax");
+            emit("    call    %s", platform_symbol("free"));
+            break;
+        }
+
         /*
          * System V uses separate register sequences for integers (rdi...)
          * and doubles (xmm0...). Generate in reverse, save each result on
@@ -422,8 +505,62 @@ static void generate_x86_statement(struct ASTNode *node) {
         break;
 
     case NODE_VAR_DECL: {
-        struct Local *local = add_local(node->var_decl.name, node->var_decl.type);
-        if (node->var_decl.initializer) {
+        struct Local *local = add_local_desc(node->var_decl.name,
+                                             node->var_decl.type,
+                                             node->var_decl.pointer_depth,
+                                             node->var_decl.is_heap);
+        if (local->is_heap && local->pointer_depth == 1) {
+            int init_is_pointer = 0;
+            if (node->var_decl.initializer &&
+                node->var_decl.initializer->type == NODE_CALL &&
+                strcmp(node->var_decl.initializer->call.name, "move") == 0) {
+                init_is_pointer = 1;
+            }
+            if (!init_is_pointer && node->var_decl.initializer &&
+                node->var_decl.initializer->type == NODE_CALL) {
+                struct ASTNode *fn = find_function(node->var_decl.initializer->call.name);
+                if (fn && fn->function.return_is_heap && fn->function.return_pointer_depth > 0) {
+                    init_is_pointer = 1;
+                }
+            }
+            if (init_is_pointer) {
+                /* ownership transfer: take pointer directly */
+                generate_x86_expression(node->var_decl.initializer, local->type);
+                emit_x86_store_local(local);
+            } else {
+                int size = type_desc_size(local->type, 0);
+                /* allocate heap storage */
+                emit("    mov     edi, %d", size);
+                emit("    xor     eax, eax");
+                emit("    call    %s", platform_symbol("malloc"));
+                emit("    mov     QWORD PTR [rbp-%d], rax", local->offset);
+                if (node->var_decl.initializer) {
+                    /* store initializer into allocated memory */
+                    emit("    push    rax");
+                    generate_x86_expression(node->var_decl.initializer, local->type);
+                    emit("    pop     rdx");
+                    switch (local->type) {
+                    case TYPE_I8:
+                    case TYPE_CHAR:
+                    case TYPE_BOOL:
+                        emit("    mov     BYTE PTR [rdx], al");
+                        break;
+                    case TYPE_I16:
+                        emit("    mov     WORD PTR [rdx], ax");
+                        break;
+                    case TYPE_F32:
+                        emit("    movss   DWORD PTR [rdx], xmm0");
+                        break;
+                    case TYPE_F64:
+                        emit("    movsd   QWORD PTR [rdx], xmm0");
+                        break;
+                    default:
+                        emit("    mov     DWORD PTR [rdx], eax");
+                        break;
+                    }
+                }
+            }
+        } else if (node->var_decl.initializer) {
             generate_x86_expression(node->var_decl.initializer, local->type);
             emit_x86_store_local(local);
         }
@@ -438,6 +575,36 @@ static void generate_x86_statement(struct ASTNode *node) {
         }
         generate_x86_expression(node->assign.expression, local->type);
         emit_x86_store_local(local);
+        break;
+    }
+
+    case NODE_DEREF_ASSIGN: {
+        /* *ptr = expr; evaluate expr, save, evaluate ptr, store */
+        struct Local *local = NULL;
+        generate_x86_expression(node->deref_assign.expression, TYPE_I32);
+        emit("    push    rax");
+        generate_x86_expression(node->deref_assign.target, TYPE_I32);
+        emit("    pop     rcx");
+        if (node->deref_assign.target->type == NODE_IDENTIFIER) {
+            local = find_local(node->deref_assign.target->identifier.name);
+        }
+        if (local && local->pointer_depth == 1) {
+            switch (local->type) {
+            case TYPE_I8:
+            case TYPE_CHAR:
+            case TYPE_BOOL:
+                emit("    mov     BYTE PTR [rax], cl");
+                break;
+            case TYPE_I16:
+                emit("    mov     WORD PTR [rax], cx");
+                break;
+            default:
+                emit("    mov     DWORD PTR [rax], ecx");
+                break;
+            }
+        } else {
+            emit("    mov     DWORD PTR [rax], ecx");
+        }
         break;
     }
 
