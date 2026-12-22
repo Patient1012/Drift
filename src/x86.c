@@ -577,6 +577,13 @@ static void generate_x86_statement(struct ASTNode *node) {
     int i;
 
     switch (node->type) {
+    case NODE_DEFER:
+        /* Register the defer body for later execution on scope exit.
+         * The body itself is not emitted here; it will be emitted
+         * in reverse order before each return and at function end. */
+        defer_add(node->defer_statement.body);
+        break;
+
     case NODE_RETURN:
         generate_x86_expression(node->return_statement.expression,
                                 current_return_type);
@@ -594,6 +601,43 @@ static void generate_x86_statement(struct ASTNode *node) {
         } else if (current_return_type == TYPE_F64) {
             emit("    cvttsd2si eax, xmm0");
         }
+
+        /* Save the return value, run deferred cleanups in LIFO order,
+         * then restore the return value before returning. Defers may
+         * clobber eax/xmm0, so we spill the result to the stack. */
+        emit("    sub     rsp, 8");
+        if (is_float_type(current_return_type)) {
+            if (current_return_type == TYPE_F32) {
+                emit("    movss   DWORD PTR [rsp], xmm0");
+            } else {
+                emit("    movsd   QWORD PTR [rsp], xmm0");
+            }
+        } else {
+            emit("    mov     DWORD PTR [rsp], eax");
+        }
+        {
+            int j;
+            for (j = defer_count_get() - 1; j >= 0; j--) {
+                struct ASTNode *defer_body = defer_get(j);
+                if (defer_body && defer_body->type == NODE_BLOCK) {
+                    int k;
+                    for (k = 0; k < defer_body->block.count; k++) {
+                        generate_x86_statement(defer_body->block.statements[k]);
+                    }
+                }
+            }
+        }
+        if (is_float_type(current_return_type)) {
+            if (current_return_type == TYPE_F32) {
+                emit("    movss   xmm0, DWORD PTR [rsp]");
+            } else {
+                emit("    movsd   xmm0, QWORD PTR [rsp]");
+            }
+        } else {
+            emit("    mov     eax, DWORD PTR [rsp]");
+        }
+        emit("    add     rsp, 8");
+
         emit("    leave");
         emit("    ret");
         break;
@@ -954,6 +998,20 @@ static void generate_x86_function(struct ASTNode *function) {
 
     for (i = 0; i < function->function.body->block.count; i++) {
         generate_x86_statement(function->function.body->block.statements[i]);
+    }
+
+    /* Run deferred cleanups in LIFO order before the implicit return. */
+    {
+        int j;
+        for (j = defer_count_get() - 1; j >= 0; j--) {
+            struct ASTNode *defer_body = defer_get(j);
+            if (defer_body && defer_body->type == NODE_BLOCK) {
+                int k;
+                for (k = 0; k < defer_body->block.count; k++) {
+                    generate_x86_statement(defer_body->block.statements[k]);
+                }
+            }
+        }
     }
 
     /* Functions without a return statement return 0. */

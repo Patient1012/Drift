@@ -45,6 +45,33 @@ int local_count;	/* how many locals are currently registered */
 int local_capacity; /* current capacity of the locals array */
 int frame_size;		/* bytes needed for locals, before alignment */
 
+/* Deferred cleanup blocks collected during code generation.
+ * When a defer { ... } statement is encountered, its body block
+ * is stored here. Before each return and at the end of the
+ * function, all deferred blocks are emitted in LIFO order. */
+#define MAX_DEFERS 64
+struct ASTNode *defer_blocks[MAX_DEFERS];
+int defer_count;
+
+void defer_add(struct ASTNode *body) {
+    if (defer_count >= MAX_DEFERS) {
+        error("too many defer statements");
+    }
+    defer_blocks[defer_count++] = body;
+}
+
+int defer_count_get(void) {
+    return defer_count;
+}
+
+struct ASTNode *defer_get(int index) {
+    return defer_blocks[index];
+}
+
+void defer_clear(void) {
+    defer_count = 0;
+}
+
 /* Grow the locals array when it fills up. */
 static void grow_locals(void) {
 	int new_cap = local_capacity ? local_capacity * 2 : INITIAL_LOCAL_CAPACITY;
@@ -362,6 +389,9 @@ void scan_locals(struct ASTNode *node) {
 		scan_locals(node->for_statement.initializer);
 		scan_locals(node->for_statement.body);
 	}
+	else if (node->type == NODE_DEFER) {
+		scan_locals(node->defer_statement.body);
+	}
 	else if (node->type == NODE_BLOCK) {
 		for (i = 0; i < node->block.count; i++) {
 			scan_locals(node->block.statements[i]);
@@ -418,4 +448,5 @@ void free_locals(void) {
 	local_count = 0;
 	local_capacity = 0;
 	frame_size = 0;
+	defer_clear();
 }

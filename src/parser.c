@@ -783,6 +783,26 @@ struct ASTNode *parse_statement(void) {
     }
 
     /*
+     * --- defer statement ---
+     *
+     * defer { ... }
+     *
+     * The body block runs when the enclosing scope exits.
+     * Multiple defers run in LIFO order.
+     */
+    if (token.type == TOK_DEFER) {
+        struct ASTNode *node;
+        next_token();
+
+        node = new_node(NODE_DEFER);
+        expect(TOK_LBRACE);
+        node->defer_statement.body = parse_block();
+        expect(TOK_RBRACE);
+
+        return node;
+    }
+
+    /*
      * --- for loop ---
      *
      * for ([type] name = init; condition; update) { body }

@@ -81,6 +81,7 @@ typedef enum {
     TOK_WHILE,   /* while (cond) { ... } */
     TOK_FOR,     /* for (init; cond; update) { ... } */
     TOK_RETURN,
+    TOK_DEFER,   /* defer { ... } - deferred cleanup on scope exit */
     TOK_IMPORT,  /* import("module"); */
     TOK_BOOL,
     TOK_TRUE,
@@ -258,6 +259,7 @@ typedef enum {
     NODE_IF,                    /* if (condition) { ... } else { ... } */
     NODE_WHILE,                 /* while (condition) { ... }   (new) */
     NODE_FOR,                   /* for (init; cond; update) { ... } (new) */
+    NODE_DEFER,                 /* defer { ... } - cleanup on scope exit (new) */
     NODE_IMPORT,                /* import("module", ...); */
     NODE_NAMESPACE_ACCESS,      /* namespace.identifier */
     NODE_VAR_DECL,              /* i32 name = expression; */
@@ -352,6 +354,15 @@ struct ASTNode {
             struct ASTNode *update;
             struct ASTNode *body;
         } for_statement;
+
+        /* NODE_DEFER
+         * `defer { ... }` - the body block runs when the enclosing scope
+         * exits (when the function returns or falls through). Multiple
+         * defers run in LIFO order (last deferred, first executed).
+         */
+        struct {
+            struct ASTNode *body;
+        } defer_statement;
 
         /* NODE_VAR_DECL */
         struct {
@@ -679,6 +690,13 @@ extern Type call_argument_type(struct ASTNode *call, int index);
  * Handles blocks, if/else, while, and for bodies.
  */
 extern void scan_locals(struct ASTNode *node);
+
+/* Deferred cleanup blocks. */
+#define MAX_DEFERS 64
+extern void defer_add(struct ASTNode *body);
+extern int defer_count_get(void);
+extern struct ASTNode *defer_get(int index);
+extern void defer_clear(void);
 
 /*
  * Work out how much stack space a function needs. Scans the body once to

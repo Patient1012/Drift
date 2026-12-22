@@ -438,6 +438,11 @@ static void analyze_stmt(Analyzer *a, struct ASTNode *node) {
         }
         pop_scope(a);
         break;
+    case NODE_DEFER:
+        /* Deferred cleanup bodies are analyzed for correctness.
+         * They run when the enclosing scope exits. */
+        analyze_stmt(a, node->defer_statement.body);
+        break;
     case NODE_BLOCK:
         for (i = 0; i < node->block.count; i++) {
             analyze_stmt(a, node->block.statements[i]);

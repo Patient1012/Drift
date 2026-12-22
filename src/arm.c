@@ -488,6 +488,11 @@ static void generate_arm_statement(struct ASTNode *node) {
     int i;
 
     switch (node->type) {
+    case NODE_DEFER:
+        /* Register the defer body for later execution on scope exit. */
+        defer_add(node->defer_statement.body);
+        break;
+
     case NODE_RETURN:
         generate_arm_expression(node->return_statement.expression,
                                 current_return_type);
@@ -505,6 +510,25 @@ static void generate_arm_statement(struct ASTNode *node) {
         } else if (current_return_type == TYPE_F64) {
             emit("    fcvtzs  w0, d0");
         }
+
+        /* Save the return value, run deferred cleanups in LIFO order,
+         * then restore the return value before returning. Defers may
+         * clobber w0/xmm0, so we spill the result to the stack. */
+        emit("    str     w0, [sp, #-16]!");
+        {
+            int j;
+            for (j = defer_count_get() - 1; j >= 0; j--) {
+                struct ASTNode *defer_body = defer_get(j);
+                if (defer_body && defer_body->type == NODE_BLOCK) {
+                    int k;
+                    for (k = 0; k < defer_body->block.count; k++) {
+                        generate_arm_statement(defer_body->block.statements[k]);
+                    }
+                }
+            }
+        }
+        emit("    ldr     w0, [sp], #16");
+
         emit("    mov     sp, x29");
         emit("    ldp     x29, x30, [sp], #16");
         emit("    ret");
@@ -751,6 +775,20 @@ static void generate_arm_function(struct ASTNode *function) {
 
     for (i = 0; i < function->function.body->block.count; i++) {
         generate_arm_statement(function->function.body->block.statements[i]);
+    }
+
+    /* Run deferred cleanups in LIFO order before the implicit return. */
+    {
+        int j;
+        for (j = defer_count_get() - 1; j >= 0; j--) {
+            struct ASTNode *defer_body = defer_get(j);
+            if (defer_body && defer_body->type == NODE_BLOCK) {
+                int k;
+                for (k = 0; k < defer_body->block.count; k++) {
+                    generate_arm_statement(defer_body->block.statements[k]);
+                }
+            }
+        }
     }
 
     /* Functions without a return statement return 0. */

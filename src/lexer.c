@@ -303,6 +303,9 @@ void next_token(void) {
         } else if (strcmp(token.name, "for") == 0) {
             /* for keyword - added for for loops */
             token.type = TOK_FOR;
+        } else if (strcmp(token.name, "defer") == 0) {
+            /* defer keyword - deferred cleanup on scope exit */
+            token.type = TOK_DEFER;
         } else if (strcmp(token.name, "return") == 0) {
             token.type = TOK_RETURN;
         } else if (strcmp(token.name, "import") == 0) {
@@ -394,6 +397,7 @@ const char *token_type_name(DriftTokenType type) {
     case TOK_ELSE:   return "else";
     case TOK_WHILE:  return "while";
     case TOK_FOR:    return "for";
+    case TOK_DEFER:  return "defer";
     case TOK_RETURN: return "return";
     case TOK_IMPORT: return "import";
     case TOK_STRING: return "string literal";
