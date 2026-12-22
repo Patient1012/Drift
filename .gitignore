@@ -33,3 +33,6 @@ functions
 booleans
 floats
 types
+
+# Build directory
+build/
