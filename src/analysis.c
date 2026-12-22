@@ -22,6 +22,7 @@ typedef struct {
     Type type;
     int pointer_depth;
     int is_heap;
+    int is_const;
     int is_param;
     OwnerState state;
     int decl_line;
@@ -96,7 +97,7 @@ static VarState *lookup(Analyzer *a, const char *name) {
 
 static VarState *declare_var(Analyzer *a, const char *name, Type type,
                              int pointer_depth, int is_heap, int line,
-                             int is_param) {
+                             int is_param, int is_const) {
     Scope *s;
     VarState *v;
     if (a->scope_count == 0) {
@@ -120,6 +121,7 @@ static VarState *declare_var(Analyzer *a, const char *name, Type type,
     v->type = type;
     v->pointer_depth = pointer_depth;
     v->is_heap = is_heap;
+    v->is_const = is_const;
     v->is_param = is_param;
     v->decl_line = line;
     v->state = is_heap ? STATE_OWNED : STATE_NONE;
@@ -291,7 +293,7 @@ static void analyze_stmt(Analyzer *a, struct ASTNode *node) {
     case NODE_VAR_DECL: {
         VarState *v = declare_var(a, node->var_decl.name, node->var_decl.type,
                                   node->var_decl.pointer_depth, node->var_decl.is_heap,
-                                  node->line, 0);
+                                  node->line, 0, node->var_decl.is_const);
         if (node->var_decl.initializer) {
             struct ASTNode *init = node->var_decl.initializer;
             const char *local_name = NULL;
@@ -324,6 +326,10 @@ static void analyze_stmt(Analyzer *a, struct ASTNode *node) {
     }
     case NODE_ASSIGN: {
         VarState *v = lookup(a, node->assign.name);
+        if (v && v->is_const) {
+            error_at(node->line, "cannot assign to const variable '%s'",
+                     node->assign.name);
+        }
         struct ASTNode *expr = node->assign.expression;
         if (v && v->is_heap && v->state == STATE_OWNED) {
             /* overwriting an owning pointer would leak */
@@ -460,7 +466,8 @@ static void analyze_function(struct ASTNode *function) {
                     function->function.parameter_is_heap
                         ? function->function.parameter_is_heap[i] : 0,
                     function->line,
-                    1);
+                    1,  /* is_param */
+                    0); /* is_const: parameters are not const */
     }
     if (function->function.body && function->function.body->type == NODE_BLOCK) {
         analyze_stmt(&a, function->function.body);
@@ -488,6 +495,9 @@ void analyze_program(struct ASTNode *program) {
         return;
     }
     for (i = 0; i < program->program.function_count; i++) {
+        if (program->program.functions[i]->type == NODE_STRUCT_DECL) {
+            continue;
+        }
         analyze_function(program->program.functions[i]);
     }
 }

@@ -60,11 +60,20 @@ typedef enum {
     TOK_I8,
     TOK_I16,
     TOK_I32,
+    TOK_UI8,
+    TOK_UI16,
+    TOK_UI32,
     TOK_I64,
     TOK_F32,
     TOK_F64,
     TOK_STR,
     TOK_CHAR,
+
+    /* qualifiers */
+    TOK_CONST,
+
+    /* compound types */
+    TOK_STRUCT,
 
     /* keywords */
     TOK_IF,
@@ -158,24 +167,66 @@ typedef enum {
     TYPE_I8,
     TYPE_I16,
     TYPE_I32,
+    TYPE_UI8,
+    TYPE_UI16,
+    TYPE_UI32,
     TYPE_CHAR,
     TYPE_BOOL,
     TYPE_STR,
     TYPE_F32,
-    TYPE_F64
+    TYPE_F64,
+    TYPE_STRUCT,
 } Type;
 
 typedef struct {
     Type base;
     int pointer_depth;
     int is_heap;
+    int struct_index; /* index into struct_defs when base == TYPE_STRUCT */
 } TypeSpec;
+
+#define MAX_STRUCTS 32
+#define MAX_STRUCT_FIELDS 16
+
+/* A single field within a struct definition. */
+typedef struct {
+    char name[MAX_NAME];
+    Type type;
+    int pointer_depth;
+    int is_heap;
+    int offset;   /* byte offset from the start of the struct */
+    int size;     /* byte size of the field */
+} StructField;
+
+/* A compiled struct definition. */
+typedef struct {
+    char name[MAX_NAME];
+    StructField fields[MAX_STRUCT_FIELDS];
+    int field_count;
+    int total_size;
+} StructDef;
+
+/* Global struct definition table. */
+extern StructDef struct_defs[MAX_STRUCTS];
+extern int struct_def_count;
+
+/* Look up a struct definition by name. Returns index, or -1 if not found. */
+extern int find_struct_def(const char *name);
+
+/* Register a struct definition. Returns its index. */
+extern int add_struct_def(const char *name);
 
 extern int is_float_type(Type type);
 extern int is_pointer_like(int pointer_depth, int is_heap);
 extern int type_size(Type type);
 extern int type_desc_size(Type type, int pointer_depth);
 extern const char *type_name(Type type);
+
+/* Struct definition table. */
+extern StructDef struct_defs[MAX_STRUCTS];
+extern int struct_def_count;
+extern int find_struct_def(const char *name);
+extern int add_struct_def(const char *name);
 
 /*
  * Read a type keyword from the current token and advance past it. Defined in
@@ -220,7 +271,10 @@ typedef enum {
     NODE_EXPRESSION_STATEMENT,  /* expression; */
     NODE_ADDR,                  /* &name (address-of) */
     NODE_DEREF,                 /* *expr (pointer dereference) */
-    NODE_DEREF_ASSIGN           /* *expr = expr; */
+    NODE_DEREF_ASSIGN,          /* *expr = expr; */
+    NODE_STRUCT_DECL,           /* struct Name { ... }; (top-level declaration) */
+    NODE_STRUCT_ACCESS,         /* expr.field */
+    NODE_STRUCT_TYPE,           /* struct Name used as a type */
 } NodeType;
 
 struct ASTNode;
@@ -305,12 +359,16 @@ struct ASTNode {
             Type type;
             int pointer_depth;
             int is_heap; /* owning heap allocation via ! */
+            int is_const; /* compile-time constant: cannot be reassigned */
+            int struct_index; /* index into struct_defs when type == TYPE_STRUCT */
             struct ASTNode *initializer;
         } var_decl;
 
         /* NODE_ASSIGN */
         struct {
             char name[MAX_NAME];
+            char field[MAX_NAME];    /* field name for struct.field = expr */
+            int has_field;           /* 1 if this is a struct field assignment */
             struct ASTNode *expression;
         } assign;
 
@@ -388,6 +446,28 @@ struct ASTNode {
             struct ASTNode *target;
             struct ASTNode *expression;
         } deref_assign;
+
+        /* NODE_STRUCT_DECL: struct Name { ... }; */
+        struct {
+            char name[MAX_NAME];
+            StructField fields[MAX_STRUCT_FIELDS];
+            int field_count;
+            int total_size;
+        } struct_decl;
+
+        /* NODE_STRUCT_ACCESS: expr.field */
+        struct {
+            struct ASTNode *object;
+            char field[MAX_NAME];
+            int field_index;   /* index of field within the struct */
+            int field_offset;  /* byte offset from struct base */
+        } struct_access;
+
+        /* NODE_STRUCT_TYPE: struct Name as a type specifier */
+        struct {
+            char name[MAX_NAME];
+            int struct_index;  /* index into struct_defs */
+        } struct_type;
     };
 };
 
@@ -479,6 +559,7 @@ typedef struct Local {
     Type type;
     int pointer_depth; /* 0 = scalar, 1 = T*, 2 = T** ... */
     int is_heap;       /* 1 if declared with ! (owning heap allocation) */
+    int struct_index;  /* index into struct_defs when type == TYPE_STRUCT */
     int offset;
 } Local;
 
@@ -575,7 +656,8 @@ extern Local *find_local(const char *name);
  * i32/i16 and char each use a 4-byte slot; f64 uses an 8-byte slot.
  */
 extern Local *add_local(const char *name, Type type);
-extern Local *add_local_desc(const char *name, Type type, int pointer_depth, int is_heap);
+extern Local *add_local_desc(const char *name, Type type, int pointer_depth, int is_heap,
+                             int struct_index);
 
 /* Find a function declaration so its signature can be used at call sites. */
 extern struct ASTNode *find_function(const char *name);

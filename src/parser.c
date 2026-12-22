@@ -99,6 +99,9 @@ void *allocate(size_t size) {
 FloatLiteral float_literals[MAX_FLOAT_LITERALS];
 int float_literal_count;
 
+StructDef struct_defs[MAX_STRUCTS];
+int struct_def_count;
+
 int add_float_literal(double value, int is_f32) {
     int i;
 
@@ -123,6 +126,39 @@ const char *float_label(int index) {
     static char buffer[32];
     snprintf(buffer, sizeof(buffer), ".Lfloat%d", index);
     return buffer;
+}
+
+/* ================================================================
+ * STRUCT DEFINITION TABLE
+ * ================================================================ */
+
+/* Look up a struct definition by name. Returns index, or -1 if not found. */
+int find_struct_def(const char *name) {
+    int i;
+    for (i = 0; i < struct_def_count; i++) {
+        if (strcmp(struct_defs[i].name, name) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* Register a struct definition. Returns its index. */
+int add_struct_def(const char *name) {
+    StructDef *def;
+    if (find_struct_def(name) >= 0) {
+        error("redefinition of struct '%s'", name);
+    }
+    if (struct_def_count >= MAX_STRUCTS) {
+        error("too many struct definitions");
+    }
+    def = &struct_defs[struct_def_count];
+    memset(def, 0, sizeof(*def));
+    strncpy(def->name, name, MAX_NAME - 1);
+    def->name[MAX_NAME - 1] = '\0';
+    def->field_count = 0;
+    def->total_size = 0;
+    return struct_def_count++;
 }
 
 /* ================================================================
@@ -189,12 +225,18 @@ int type_size(Type type) {
     if (type == TYPE_F64 || type == TYPE_STR) {
         return 8;
     }
+    if (type == TYPE_STRUCT) {
+        return 0; /* size depends on the specific struct */
+    }
     return 4;
 }
 
 int type_desc_size(Type type, int pointer_depth) {
     if (pointer_depth > 0) {
         return 8;
+    }
+    if (type == TYPE_STRUCT) {
+        return 0; /* size resolved via struct_defs[struct_index].total_size */
     }
     return type_size(type);
 }
@@ -208,12 +250,16 @@ const char *type_name(Type type) {
     switch (type) {
     case TYPE_I8:   return "i8";
     case TYPE_I32:  return "i32";
+    case TYPE_UI8:  return "ui8";
+    case TYPE_UI32: return "ui32";
     case TYPE_I16:  return "i16";
+    case TYPE_UI16: return "ui16";
     case TYPE_CHAR: return "char";
     case TYPE_BOOL: return "bool";
     case TYPE_STR:  return "str";
     case TYPE_F32:  return "f32";
     case TYPE_F64:  return "f64";
+    case TYPE_STRUCT: return "struct";
     }
     return "unknown type";
 }
@@ -225,6 +271,7 @@ const char *type_name(Type type) {
  */
 int is_type_token(DriftTokenType type) {
     return type == TOK_I8 || type == TOK_I16 || type == TOK_I32 ||
+           type == TOK_UI8 || type == TOK_UI16 || type == TOK_UI32 ||
            type == TOK_I64 || type == TOK_F32 || type == TOK_F64 ||
            type == TOK_CHAR || type == TOK_BOOL || type == TOK_STR;
 }
@@ -248,6 +295,9 @@ TypeSpec parse_type_spec(void) {
     case TOK_I8:   spec.base = TYPE_I8; break;
     case TOK_I32:  spec.base = TYPE_I32; break;
     case TOK_I16:  spec.base = TYPE_I16; break;
+    case TOK_UI8:  spec.base = TYPE_UI8; break;
+    case TOK_UI32: spec.base = TYPE_UI32; break;
+    case TOK_UI16: spec.base = TYPE_UI16; break;
     case TOK_CHAR: spec.base = TYPE_CHAR; break;
     case TOK_BOOL: spec.base = TYPE_BOOL; break;
     case TOK_F32:  spec.base = TYPE_F32; break;
@@ -258,6 +308,19 @@ TypeSpec parse_type_spec(void) {
     case TOK_STR:
         spec.base = TYPE_STR;
         break;
+    case TOK_STRUCT: {
+        next_token();
+        if (token.type != TOK_IDENT) {
+            error("expected struct name after 'struct'");
+        }
+        spec.base = TYPE_STRUCT;
+        spec.struct_index = find_struct_def(token.name);
+        if (spec.struct_index < 0) {
+            error("undefined struct '%s'", token.name);
+        }
+        next_token();
+        break;
+    }
     default:
         error("expected a type but found '%s'", token.name);
         break;
@@ -349,6 +412,7 @@ struct ASTNode *new_node(NodeType type) {
 struct ASTNode *parse_expression(void);
 struct ASTNode *parse_statement(void);
 struct ASTNode *parse_import_statement(void);
+struct ASTNode *parse_struct_decl(void);
 static void grow_call_arguments(struct ASTNode *node);
 
 /* ================================================================
@@ -454,11 +518,18 @@ struct ASTNode *parse_primary(void) {
                 return node;
             }
 
-            /* namespace.identifier as a value */
+            /* expr.field: struct field access */
             {
-                struct ASTNode *node = new_node(NODE_NAMESPACE_ACCESS);
-                strcpy(node->namespace_access.namespace, first);
-                strcpy(node->namespace_access.name, second);
+                struct ASTNode *node = new_node(NODE_STRUCT_ACCESS);
+                /* Build a temporary identifier node for the object. */
+                struct ASTNode *obj = new_node(NODE_IDENTIFIER);
+                strcpy(obj->identifier.name, first);
+                obj->line = node->line;
+                node->struct_access.object = obj;
+                strcpy(node->struct_access.field, second);
+                /* Resolve the field offset now if the object is a known struct. */
+                node->struct_access.field_index = -1;
+                node->struct_access.field_offset = 0;
                 return node;
             }
         }
@@ -801,7 +872,43 @@ struct ASTNode *parse_statement(void) {
         return node;
     }
 
+    int is_const = 0;
+    if (token.type == TOK_CONST) {
+        is_const = 1;
+        next_token();
+    }
+
+    /* struct Name var; */
+    if (token.type == TOK_STRUCT) {
+        next_token();
+        if (token.type != TOK_IDENT) {
+            error("expected struct name after 'struct'");
+        }
+        char struct_name[MAX_NAME];
+        strcpy(struct_name, token.name);
+        next_token();
+        int si = find_struct_def(struct_name);
+        if (si < 0) {
+            error("undefined struct '%s'", struct_name);
+        }
+        if (token.type != TOK_IDENT) {
+            error("expected variable name after struct type");
+        }
+        struct ASTNode *node = new_node(NODE_VAR_DECL);
+        node->var_decl.type = TYPE_STRUCT;
+        node->var_decl.pointer_depth = 0;
+        node->var_decl.is_heap = 0;
+        node->var_decl.is_const = is_const;
+        node->var_decl.struct_index = si;
+        strcpy(node->var_decl.name, token.name);
+        node->var_decl.initializer = NULL;
+        next_token();
+        expect(TOK_SEMI);
+        return node;
+    }
+
     if (token.type == TOK_I8 || token.type == TOK_I16 || token.type == TOK_I32 ||
+        token.type == TOK_UI8 || token.type == TOK_UI16 || token.type == TOK_UI32 ||
         token.type == TOK_I64 || token.type == TOK_CHAR || token.type == TOK_F32 ||
         token.type == TOK_F64 || token.type == TOK_BOOL || token.type == TOK_STR) {
         struct ASTNode *node;
@@ -811,6 +918,8 @@ struct ASTNode *parse_statement(void) {
         node->var_decl.type = spec.base;
         node->var_decl.pointer_depth = spec.pointer_depth;
         node->var_decl.is_heap = spec.is_heap;
+        node->var_decl.is_const = is_const;
+        node->var_decl.struct_index = spec.struct_index;
         if (token.type != TOK_IDENT) {
             error("expected a variable name after '%s'", type_name(spec.base));
         }
@@ -825,6 +934,10 @@ struct ASTNode *parse_statement(void) {
 
         expect(TOK_SEMI);
         return node;
+    }
+
+    if (is_const) {
+        error("expected a type after 'const', found '%s'", token.name);
     }
 
     /* Dereference assignment: *ptr = expr; */
@@ -865,9 +978,36 @@ struct ASTNode *parse_statement(void) {
 
             node = new_node(NODE_ASSIGN);
             strcpy(node->assign.name, name);
+            node->assign.has_field = 0;
+            node->assign.field[0] = '\0';
             node->assign.expression = parse_expression();
             expect(TOK_SEMI);
             return node;
+        }
+
+        /* Struct field assignment: identifier.field = expr */
+        if (token.type == TOK_DOT) {
+            char field[MAX_NAME];
+            next_token();
+            if (token.type != TOK_IDENT) {
+                restore_lexer(saved);
+            } else {
+                strcpy(field, token.name);
+                next_token();
+                if (token.type == TOK_ASSIGN) {
+                    struct ASTNode *node;
+                    next_token();
+
+                    node = new_node(NODE_ASSIGN);
+                    strcpy(node->assign.name, name);
+                    strcpy(node->assign.field, field);
+                    node->assign.has_field = 1;
+                    node->assign.expression = parse_expression();
+                    expect(TOK_SEMI);
+                    return node;
+                }
+                restore_lexer(saved);
+            }
         }
 
         restore_lexer(saved);
@@ -1036,6 +1176,109 @@ struct ASTNode *parse_function(void) {
 }
 
 /*
+ * Parse a struct declaration:
+ *
+ *     struct Name {
+ *         type field;
+ *         type field;
+ *     };
+ *
+ * Fields must be scalar types (no nesting, no arrays). Each field gets a
+ * sequential offset; the struct is laid out contiguously with no padding
+ * beyond field alignment (i8/i16/char = 1/2 bytes, i32/ui32/f32 = 4 bytes,
+ * f64/str = 8 bytes).
+ */
+struct ASTNode *parse_struct_decl(void) {
+    struct ASTNode *node;
+    int struct_index;
+    int i;
+
+    /* Consume 'struct' keyword. */
+    next_token();
+
+    if (token.type != TOK_IDENT) {
+        error("expected struct name after 'struct'");
+    }
+    {
+        char name[MAX_NAME];
+        strcpy(name, token.name);
+        next_token();
+
+        /* Register the struct definition. Error on redefinition. */
+        if (find_struct_def(name) >= 0) {
+            error("redefinition of struct '%s'", name);
+        }
+        struct_index = add_struct_def(name);
+
+        expect(TOK_LBRACE);
+
+        node = new_node(NODE_STRUCT_DECL);
+        strcpy(node->struct_decl.name, name);
+        node->struct_decl.field_count = 0;
+        node->struct_decl.total_size = 0;
+
+        while (token.type != TOK_RBRACE && token.type != TOK_EOF) {
+            TypeSpec fspec;
+            StructField *field;
+
+            if (node->struct_decl.field_count >= MAX_STRUCT_FIELDS) {
+                error("too many fields in struct '%s'", name);
+            }
+
+            fspec = parse_type_spec();
+            if (token.type != TOK_IDENT) {
+                error("expected field name after type in struct '%s'", name);
+            }
+            strcpy(node->struct_decl.fields[node->struct_decl.field_count].name,
+                   token.name);
+            next_token();
+            expect(TOK_SEMI);
+
+            field = &node->struct_decl.fields[node->struct_decl.field_count];
+            field->type = fspec.base;
+            field->pointer_depth = fspec.pointer_depth;
+            field->is_heap = fspec.is_heap;
+
+            /* Field size: pointers are 8 bytes; otherwise type_size. */
+            if (field->pointer_depth > 0) {
+                field->size = 8;
+            } else {
+                field->size = type_size(field->type);
+                if (field->size == 0 && field->type == TYPE_STRUCT) {
+                    error("nested structs are not supported");
+                }
+            }
+
+            /* Align offset to field size. */
+            node->struct_decl.total_size =
+                (node->struct_decl.total_size + field->size - 1) & ~(field->size - 1);
+            field->offset = node->struct_decl.total_size;
+            node->struct_decl.total_size += field->size;
+
+            node->struct_decl.field_count++;
+        }
+
+        expect(TOK_RBRACE);
+        expect(TOK_SEMI);
+
+        node->struct_decl.total_size = node->struct_decl.total_size;
+
+        /* Register in the global struct definition table. */
+        {
+            StructDef *def = &struct_defs[struct_index];
+            strcpy(def->name, name);
+            def->field_count = node->struct_decl.field_count;
+            def->total_size = node->struct_decl.total_size;
+            for (i = 0; i < node->struct_decl.field_count; i++) {
+                def->fields[i] = node->struct_decl.fields[i];
+            }
+        }
+    }
+
+    return node;
+}
+
+/*
  * A Drift file is a list of import statements and function declarations.
  * Import statements may appear anywhere at the top level.
  */
@@ -1075,6 +1318,12 @@ struct ASTNode *parse_program(void) {
             }
             program->program.imports[program->program.import_count++] =
                 parse_import_statement();
+        } else if (token.type == TOK_STRUCT) {
+            if (program->program.function_count >= program->program.function_capacity) {
+                grow_program_functions(program);
+            }
+            program->program.functions[program->program.function_count++] =
+                parse_struct_decl();
         } else {
             if (program->program.function_count >= program->program.function_capacity) {
                 grow_program_functions(program);

@@ -81,9 +81,15 @@ static void emit_x86_load_local(struct Local *local, Type wanted) {
     case TYPE_I16:
         emit("    movsx   eax, WORD PTR [rbp-%d]", local->offset);
         break;
+    case TYPE_UI16:
+        emit("    movzx   eax, WORD PTR [rbp-%d]", local->offset);
+        break;
     case TYPE_I8:
     case TYPE_CHAR:
         emit("    movsx   eax, BYTE PTR [rbp-%d]", local->offset);
+        break;
+    case TYPE_UI8:
+        emit("    movzx   eax, BYTE PTR [rbp-%d]", local->offset);
         break;
     case TYPE_STR:
         emit("    mov     rax, QWORD PTR [rbp-%d]", local->offset);
@@ -112,7 +118,13 @@ static void emit_x86_store_local(struct Local *local) {
     case TYPE_I8:
         emit("    mov     BYTE PTR  [rbp-%d], al", local->offset);
         break;
+    case TYPE_UI8:
+        emit("    mov     BYTE PTR  [rbp-%d], al", local->offset);
+        break;
     case TYPE_I16:
+        emit("    mov     WORD PTR [rbp-%d], ax", local->offset);
+        break;
+    case TYPE_UI16:
         emit("    mov     WORD PTR [rbp-%d], ax", local->offset);
         break;
     case TYPE_CHAR:
@@ -209,6 +221,78 @@ static void generate_x86_expression(struct ASTNode *node, Type wanted) {
         break;
     }
 
+    case NODE_STRUCT_ACCESS: {
+        /* expr.field: compute address of field within struct local, then load. */
+        struct ASTNode *obj = node->struct_access.object;
+        struct Local *local = NULL;
+        int field_i;
+        int field_offset = 0;
+        Type field_type = TYPE_I32;
+        int addr_offset;
+
+        if (!obj || obj->type != NODE_IDENTIFIER) {
+            error_at(node->line, "struct field access requires a variable");
+        }
+        local = find_local(obj->identifier.name);
+        if (!local) {
+            error_at(node->line, "undefined variable '%s'", obj->identifier.name);
+        }
+        if (local->type != TYPE_STRUCT || local->struct_index < 0) {
+            error_at(node->line, "variable '%s' is not a struct",
+                     obj->identifier.name);
+        }
+
+        for (field_i = 0; field_i < struct_defs[local->struct_index].field_count;
+             field_i++) {
+            if (strcmp(struct_defs[local->struct_index].fields[field_i].name,
+                       node->struct_access.field) == 0) {
+                field_offset = struct_defs[local->struct_index].fields[field_i].offset;
+                field_type = struct_defs[local->struct_index].fields[field_i].type;
+                break;
+            }
+        }
+        if (field_i >= struct_defs[local->struct_index].field_count) {
+            error_at(node->line,
+                     "struct '%s' has no field '%s'",
+                     struct_defs[local->struct_index].name, node->struct_access.field);
+        }
+
+        /* Field address = [rbp - local->offset + field_offset]
+         *               = [rbp - (local->offset - field_offset)] */
+        addr_offset = local->offset - field_offset;
+
+        switch (field_type) {
+        case TYPE_F64:
+            emit("    movsd   xmm0, QWORD PTR [rbp-%d]", addr_offset);
+            break;
+        case TYPE_F32:
+            emit("    movss   xmm0, DWORD PTR [rbp-%d]", addr_offset);
+            break;
+        case TYPE_I16:
+            emit("    movsx   eax, WORD PTR [rbp-%d]", addr_offset);
+            break;
+        case TYPE_UI16:
+            emit("    movzx   eax, WORD PTR [rbp-%d]", addr_offset);
+            break;
+        case TYPE_I8:
+        case TYPE_CHAR:
+            emit("    movsx   eax, BYTE PTR [rbp-%d]", addr_offset);
+            break;
+        case TYPE_UI8:
+            emit("    movzx   eax, BYTE PTR [rbp-%d]", addr_offset);
+            break;
+        case TYPE_STR:
+            emit("    mov     rax, QWORD PTR [rbp-%d]", addr_offset);
+            break;
+        default:
+            emit("    mov     eax, DWORD PTR [rbp-%d]", addr_offset);
+            break;
+        }
+
+        emit_x86_convert(field_type, wanted);
+        break;
+    }
+
     case NODE_NAMESPACE_ACCESS: {
         /* A qualified identifier used as a value resolves like a variable
          * read, looking up the bare name after the namespace. */
@@ -251,8 +335,14 @@ static void generate_x86_expression(struct ASTNode *node, Type wanted) {
             case TYPE_BOOL:
                 emit("    movsx   eax, BYTE PTR [rax]");
                 break;
+            case TYPE_UI8:
+                emit("    movzx   eax, BYTE PTR [rax]");
+                break;
             case TYPE_I16:
                 emit("    movsx   eax, WORD PTR [rax]");
+                break;
+            case TYPE_UI16:
+                emit("    movzx   eax, WORD PTR [rax]");
                 break;
             case TYPE_F32:
                 emit("    movss   xmm0, DWORD PTR [rax]");
@@ -492,8 +582,12 @@ static void generate_x86_statement(struct ASTNode *node) {
                                 current_return_type);
         if (current_return_type == TYPE_I16) {
             emit("    movsx   eax, ax");
+        } else if (current_return_type == TYPE_UI16) {
+            emit("    movzx   eax, ax");
         } else if (current_return_type == TYPE_I8 || current_return_type == TYPE_CHAR) {
             emit("    movsx   eax, al");
+        } else if (current_return_type == TYPE_UI8) {
+            emit("    movzx   eax, al");
         } else if (current_return_type == TYPE_F32) {
             /* Keep eax populated for main/exit-code compatibility. */
             emit("    cvttss2si eax, xmm0");
@@ -508,7 +602,8 @@ static void generate_x86_statement(struct ASTNode *node) {
         struct Local *local = add_local_desc(node->var_decl.name,
                                              node->var_decl.type,
                                              node->var_decl.pointer_depth,
-                                             node->var_decl.is_heap);
+                                             node->var_decl.is_heap,
+                                             node->var_decl.struct_index);
         if (local->is_heap && local->pointer_depth == 1) {
             int init_is_pointer = 0;
             if (node->var_decl.initializer &&
@@ -568,13 +663,83 @@ static void generate_x86_statement(struct ASTNode *node) {
     }
 
     case NODE_ASSIGN: {
-        struct Local *local = find_local(node->assign.name);
-        if (!local) {
-            error_at(node->line, "undefined variable '%s'",
-                     node->assign.name);
+        if (node->assign.has_field) {
+            /* struct.field = expr */
+            struct Local *local = NULL;
+            int field_i;
+            int field_offset = 0;
+            Type field_type = TYPE_I32;
+            int addr_offset;
+
+            /* We need the object as an identifier. Since the parser only
+             * supports identifier.field = expr, we create a temporary. */
+            generate_x86_expression(node->assign.expression, TYPE_I32);
+            emit("    push    rax");
+
+            /* Look up the struct variable by name. The name is stored in
+             * node->assign.name but we don't have an AST node for it.
+             * We need to find the local directly. */
+            local = find_local(node->assign.name);
+            if (!local) {
+                error_at(node->line, "undefined variable '%s'",
+                         node->assign.name);
+            }
+            if (local->type != TYPE_STRUCT || local->struct_index < 0) {
+                error_at(node->line, "variable '%s' is not a struct",
+                         node->assign.name);
+            }
+
+            for (field_i = 0;
+                 field_i < struct_defs[local->struct_index].field_count;
+                 field_i++) {
+                if (strcmp(struct_defs[local->struct_index].fields[field_i].name,
+                           node->assign.field) == 0) {
+                    field_offset = struct_defs[local->struct_index].fields[field_i].offset;
+                    field_type = struct_defs[local->struct_index].fields[field_i].type;
+                    break;
+                }
+            }
+            if (field_i >= struct_defs[local->struct_index].field_count) {
+                error_at(node->line,
+                         "struct '%s' has no field '%s'",
+                         struct_defs[local->struct_index].name, node->assign.field);
+            }
+
+            addr_offset = local->offset - field_offset;
+            emit("    pop     rax");
+
+            switch (field_type) {
+            case TYPE_F64:
+                emit("    movsd   QWORD PTR [rbp-%d], xmm0", addr_offset);
+                break;
+            case TYPE_F32:
+                emit("    movss   DWORD PTR [rbp-%d], xmm0", addr_offset);
+                break;
+            case TYPE_I8:
+            case TYPE_CHAR:
+            case TYPE_UI8:
+                emit("    mov     BYTE PTR [rbp-%d], al", addr_offset);
+                break;
+            case TYPE_I16:
+            case TYPE_UI16:
+                emit("    mov     WORD PTR [rbp-%d], ax", addr_offset);
+                break;
+            case TYPE_STR:
+                emit("    mov     QWORD PTR [rbp-%d], rax", addr_offset);
+                break;
+            default:
+                emit("    mov     DWORD PTR [rbp-%d], eax", addr_offset);
+                break;
+            }
+        } else {
+            struct Local *local = find_local(node->assign.name);
+            if (!local) {
+                error_at(node->line, "undefined variable '%s'",
+                         node->assign.name);
+            }
+            generate_x86_expression(node->assign.expression, local->type);
+            emit_x86_store_local(local);
         }
-        generate_x86_expression(node->assign.expression, local->type);
-        emit_x86_store_local(local);
         break;
     }
 
@@ -595,7 +760,13 @@ static void generate_x86_statement(struct ASTNode *node) {
             case TYPE_BOOL:
                 emit("    mov     BYTE PTR [rax], cl");
                 break;
+            case TYPE_UI8:
+                emit("    mov     BYTE PTR [rax], cl");
+                break;
             case TYPE_I16:
+                emit("    mov     WORD PTR [rax], cx");
+                break;
+            case TYPE_UI16:
                 emit("    mov     WORD PTR [rax], cx");
                 break;
             default:
@@ -804,6 +975,9 @@ void generate_x86_program(struct ASTNode *program) {
     emit("    .text");
 
     for (i = 0; i < program->program.function_count; i++) {
+        if (program->program.functions[i]->type == NODE_STRUCT_DECL) {
+            continue;
+        }
         generate_x86_function(program->program.functions[i]);
     }
 

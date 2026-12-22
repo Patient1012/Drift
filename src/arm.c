@@ -48,18 +48,23 @@ static void emit_arm_convert(Type from, Type to) {
 
     if (from == TYPE_F32 && to == TYPE_F64) {
         emit("    fcvt    d0, s0");
-    } else if (from == TYPE_F64 && to == TYPE_F32) {
+    }
+	else if (from == TYPE_F64 && to == TYPE_F32) {
         emit("    fcvt    s0, d0");
-    } else if (is_float_type(from)) {
+    }
+	else if (is_float_type(from)) {
         if (from == TYPE_F32) {
             emit("    fcvtzs  w0, s0");
-        } else {
+        }
+		else {
             emit("    fcvtzs  w0, d0");
         }
-    } else if (is_float_type(to)) {
+    }
+	else if (is_float_type(to)) {
         if (to == TYPE_F32) {
             emit("    scvtf   s0, w0");
-        } else {
+        }
+		else {
             emit("    scvtf   d0, w0");
         }
     }
@@ -77,9 +82,15 @@ static void emit_arm_load_local(struct Local *local, Type wanted) {
     case TYPE_I16:
         emit("    ldrsh   w0, [x29, #-%d]", local->offset);
         break;
-    case TYPE_I8:
+    case TYPE_UI16:
+        emit("    ldrh    w0, [x29, #-%d]", local->offset);
+        break;
+    case TYPE_I8: // falls though to char
     case TYPE_CHAR:
         emit("    ldrsb   w0, [x29, #-%d]", local->offset);
+        break;
+    case TYPE_UI8:
+        emit("    ldrb    w0, [x29, #-%d]", local->offset);
         break;
     case TYPE_STR:
         emit("    ldr     x0, [x29, #-%d]", local->offset);
@@ -104,7 +115,13 @@ static void emit_arm_store_local(struct Local *local) {
     case TYPE_I16:
         emit("    strh    w0, [x29, #-%d]", local->offset);
         break;
+    case TYPE_UI16:
+        emit("    strh    w0, [x29, #-%d]", local->offset);
+        break;
     case TYPE_CHAR:
+        emit("    strb    w0, [x29, #-%d]", local->offset);
+        break;
+    case TYPE_UI8:
         emit("    strb    w0, [x29, #-%d]", local->offset);
         break;
     case TYPE_STR:
@@ -128,7 +145,8 @@ static void emit_arm_float_compare(DriftTokenType op, Type float_type) {
         emit("    cset    w3, eq");
         emit("    and     w2, w2, w3"); /* 1 when neither operand is NaN */
         emit("    fcmp    s0, s1");
-    } else {
+    }
+	else {
         emit("    fcmp    d0, d0");
         emit("    cset    w2, eq");
         emit("    fcmp    d1, d1");
@@ -167,7 +185,8 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
     case NODE_NUMBER:
         if (node->number.value >= 0 && node->number.value <= 65535) {
             emit("    mov     w0, #%d", node->number.value);
-        } else {
+        }
+		else {
             emit("    mov     w0, #%d", node->number.value & 0xFFFF);
             if (node->number.value >> 16) {
                 emit("    movk    w0, #%d, lsl #16",
@@ -200,7 +219,8 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
                  (unsigned)((bits >> 16) & 0xFFFFu));
             emit("    fmov    s0, w0");
             emit_arm_convert(TYPE_F32, wanted);
-        } else {
+        }
+		else {
             uint64_t bits;
             memcpy(&bits, &node->float_number.value, sizeof(bits));
             emit("    movz    x0, #%u", (unsigned)(bits & 0xFFFFu));
@@ -215,7 +235,6 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
         }
         break;
     }
-
     case NODE_IDENTIFIER: {
         struct Local *local = find_local(node->identifier.name);
         if (!local) {
@@ -223,6 +242,78 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
                      node->identifier.name);
         }
         emit_arm_load_local(local, wanted);
+        break;
+    }
+
+    case NODE_STRUCT_ACCESS: {
+        /* expr.field: compute address of field within struct local, then load. */
+        struct ASTNode *obj = node->struct_access.object;
+        struct Local *local = NULL;
+        int field_i;
+        int field_offset = 0;
+        Type field_type = TYPE_I32;
+        int addr_offset;
+
+        if (!obj || obj->type != NODE_IDENTIFIER) {
+            error_at(node->line, "struct field access requires a variable");
+        }
+        local = find_local(obj->identifier.name);
+        if (!local) {
+            error_at(node->line, "undefined variable '%s'", obj->identifier.name);
+        }
+        if (local->type != TYPE_STRUCT || local->struct_index < 0) {
+            error_at(node->line, "variable '%s' is not a struct",
+                     obj->identifier.name);
+        }
+
+        for (field_i = 0; field_i < struct_defs[local->struct_index].field_count;
+             field_i++) {
+            if (strcmp(struct_defs[local->struct_index].fields[field_i].name,
+                       node->struct_access.field) == 0) {
+                field_offset = struct_defs[local->struct_index].fields[field_i].offset;
+                field_type = struct_defs[local->struct_index].fields[field_i].type;
+                break;
+            }
+        }
+        if (field_i >= struct_defs[local->struct_index].field_count) {
+            error_at(node->line,
+                     "struct '%s' has no field '%s'",
+                     struct_defs[local->struct_index].name, node->struct_access.field);
+        }
+
+        /* Field address = [x29 - local->offset + field_offset]
+         *               = [x29 - (local->offset - field_offset)] */
+        addr_offset = local->offset - field_offset;
+
+        switch (field_type) {
+        case TYPE_F64:
+            emit("    ldr     d0, [x29, #-%d]", addr_offset);
+            break;
+        case TYPE_F32:
+            emit("    ldr     s0, [x29, #-%d]", addr_offset);
+            break;
+        case TYPE_I16:
+            emit("    ldrsh   w0, [x29, #-%d]", addr_offset);
+            break;
+        case TYPE_UI16:
+            emit("    ldrh    w0, [x29, #-%d]", addr_offset);
+            break;
+        case TYPE_I8:
+        case TYPE_CHAR:
+            emit("    ldrsb   w0, [x29, #-%d]", addr_offset);
+            break;
+        case TYPE_UI8:
+            emit("    ldrb    w0, [x29, #-%d]", addr_offset);
+            break;
+        case TYPE_STR:
+            emit("    ldr     x0, [x29, #-%d]", addr_offset);
+            break;
+        default:
+            emit("    ldr     w0, [x29, #-%d]", addr_offset);
+            break;
+        }
+
+        emit_arm_convert(field_type, wanted);
         break;
     }
 
@@ -244,9 +335,11 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
         generate_arm_expression(node->binary.left, operand_type);
         if (operand_type == TYPE_F32) {
             emit("    str     s0, [sp, #-16]!");
-        } else if (operand_type == TYPE_F64) {
+        }
+		else if (operand_type == TYPE_F64) {
             emit("    str     d0, [sp, #-16]!");
-        } else {
+        }
+		else {
             emit("    str     w0, [sp, #-16]!");
         }
 
@@ -254,10 +347,12 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
         if (operand_type == TYPE_F32) {
             emit("    fmov    s1, s0");
             emit("    ldr     s0, [sp], #16");
-        } else if (operand_type == TYPE_F64) {
+        }
+		else if (operand_type == TYPE_F64) {
             emit("    fmov    d1, d0");
             emit("    ldr     d0, [sp], #16");
-        } else {
+        }
+		else {
             emit("    mov     w1, w0");
             emit("    ldr     w0, [sp], #16");
         }
@@ -265,7 +360,8 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
         if (is_comparison_op(node->binary.op)) {
             if (operands_are_float) {
                 emit_arm_float_compare(node->binary.op, operand_type);
-            } else {
+            }
+			else {
                 emit("    cmp     w0, w1");
                 switch (node->binary.op) {
                 case TOK_LT: emit("    cset    w0, lt"); break;
@@ -281,7 +377,8 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
             case TOK_PLUS:
                 if (operand_type == TYPE_F32) {
                     emit("    fadd    s0, s0, s1");
-                } else if (operand_type == TYPE_F64) {
+                }  
+                else if (operand_type == TYPE_F64) {
                     emit("    fadd    d0, d0, d1");
                 } else {
                     emit("    add     w0, w0, w1");
@@ -290,7 +387,8 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
             case TOK_MINUS:
                 if (operand_type == TYPE_F32) {
                     emit("    fsub    s0, s0, s1");
-                } else if (operand_type == TYPE_F64) {
+                }  
+                else if (operand_type == TYPE_F64) {
                     emit("    fsub    d0, d0, d1");
                 } else {
                     emit("    sub     w0, w0, w1");
@@ -395,8 +493,12 @@ static void generate_arm_statement(struct ASTNode *node) {
                                 current_return_type);
         if (current_return_type == TYPE_I16) {
             emit("    sxth    w0, w0");
+        } else if (current_return_type == TYPE_UI16) {
+            emit("    uxth    w0, w0");
         } else if (current_return_type == TYPE_I8 || current_return_type == TYPE_CHAR) {
             emit("    sxtb    w0, w0");
+        } else if (current_return_type == TYPE_UI8) {
+            emit("    uxtb    w0, w0");
         } else if (current_return_type == TYPE_F32) {
             /* Keep w0 populated for main/exit-code compatibility. */
             emit("    fcvtzs  w0, s0");
@@ -418,13 +520,78 @@ static void generate_arm_statement(struct ASTNode *node) {
     }
 
     case NODE_ASSIGN: {
-        struct Local *local = find_local(node->assign.name);
-        if (!local) {
-            error_at(node->line, "undefined variable '%s'",
-                     node->assign.name);
+        if (node->assign.has_field) {
+            /* struct.field = expr */
+            struct Local *local = NULL;
+            int field_i;
+            int field_offset = 0;
+            Type field_type = TYPE_I32;
+            int addr_offset;
+
+            generate_arm_expression(node->assign.expression, TYPE_I32);
+            emit("    str     w0, [sp, #-16]!");
+
+            local = find_local(node->assign.name);
+            if (!local) {
+                error_at(node->line, "undefined variable '%s'",
+                         node->assign.name);
+            }
+            if (local->type != TYPE_STRUCT || local->struct_index < 0) {
+                error_at(node->line, "variable '%s' is not a struct",
+                         node->assign.name);
+            }
+
+            for (field_i = 0;
+                 field_i < struct_defs[local->struct_index].field_count;
+                 field_i++) {
+                if (strcmp(struct_defs[local->struct_index].fields[field_i].name,
+                           node->assign.field) == 0) {
+                    field_offset = struct_defs[local->struct_index].fields[field_i].offset;
+                    field_type = struct_defs[local->struct_index].fields[field_i].type;
+                    break;
+                }
+            }
+            if (field_i >= struct_defs[local->struct_index].field_count) {
+                error_at(node->line,
+                         "struct '%s' has no field '%s'",
+                         struct_defs[local->struct_index].name, node->assign.field);
+            }
+
+            addr_offset = local->offset - field_offset;
+            emit("    ldr     w0, [sp], #16");
+
+            switch (field_type) {
+            case TYPE_F64:
+                emit("    str     d0, [x29, #-%d]", addr_offset);
+                break;
+            case TYPE_F32:
+                emit("    str     s0, [x29, #-%d]", addr_offset);
+                break;
+            case TYPE_I8:
+            case TYPE_CHAR:
+            case TYPE_UI8:
+                emit("    strb    w0, [x29, #-%d]", addr_offset);
+                break;
+            case TYPE_I16:
+            case TYPE_UI16:
+                emit("    strh    w0, [x29, #-%d]", addr_offset);
+                break;
+            case TYPE_STR:
+                emit("    str     x0, [x29, #-%d]", addr_offset);
+                break;
+            default:
+                emit("    str     w0, [x29, #-%d]", addr_offset);
+                break;
+            }
+        } else {
+            struct Local *local = find_local(node->assign.name);
+            if (!local) {
+                error_at(node->line, "undefined variable '%s'",
+                         node->assign.name);
+            }
+            generate_arm_expression(node->assign.expression, local->type);
+            emit_arm_store_local(local);
         }
-        generate_arm_expression(node->assign.expression, local->type);
-        emit_arm_store_local(local);
         break;
     }
 
@@ -607,6 +774,9 @@ void generate_arm_program(struct ASTNode *program) {
     emit("    .text");
 
     for (i = 0; i < program->program.function_count; i++) {
+        if (program->program.functions[i]->type == NODE_STRUCT_DECL) {
+            continue;
+        }
         generate_arm_function(program->program.functions[i]);
     }
 

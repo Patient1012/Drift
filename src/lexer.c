@@ -273,6 +273,12 @@ void next_token(void) {
             token.type = TOK_I16;
         } else if (strcmp(token.name, "i32") == 0) {
             token.type = TOK_I32;
+        } else if (strcmp(token.name, "ui8") == 0) {
+            token.type = TOK_UI8;
+        } else if (strcmp(token.name, "ui16") == 0) {
+            token.type = TOK_UI16;
+        } else if (strcmp(token.name, "ui32") == 0) {
+            token.type = TOK_UI32;
         } else if (strcmp(token.name, "i64") == 0) {
             token.type = TOK_I64;
         } else if (strcmp(token.name, "f32") == 0) {
@@ -283,6 +289,10 @@ void next_token(void) {
             token.type = TOK_STR;
         } else if (strcmp(token.name, "char") == 0) {
             token.type = TOK_CHAR;
+        } else if (strcmp(token.name, "const") == 0) {
+            token.type = TOK_CONST;
+        } else if (strcmp(token.name, "struct") == 0) {
+            token.type = TOK_STRUCT;
         } else if (strcmp(token.name, "if") == 0) {
             token.type = TOK_IF;
         } else if (strcmp(token.name, "else") == 0) {
@@ -367,12 +377,17 @@ const char *token_type_name(DriftTokenType type) {
     case TOK_I8:     return "i8";
     case TOK_I16:    return "i16";
     case TOK_I32:    return "i32";
+    case TOK_UI8:    return "ui8";
+    case TOK_UI16:   return "ui16";
+    case TOK_UI32:   return "ui32";
     case TOK_I64:    return "i64";
     case TOK_F32:    return "f32";
     case TOK_F64:    return "f64";
     case TOK_STR:    return "str";
     case TOK_CHAR:   return "char";
     case TOK_BOOL:   return "bool";
+    case TOK_CONST:  return "const";
+    case TOK_STRUCT: return "struct";
     case TOK_TRUE:   return "true";
     case TOK_FALSE:  return "false";
     case TOK_IF:     return "if";
