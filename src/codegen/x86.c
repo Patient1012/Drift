@@ -30,7 +30,7 @@
  *     .Lend:
  */
 
-#include "drift.h"
+#include "../core/drift.h"
 #include <string.h>
 
 /* The return type of the function currently being emitted. */

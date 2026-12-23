@@ -8,7 +8,7 @@
 
 #include <stdio.h>
 #include <stdint.h>
-#include "drift.h"
+#include "../core/drift.h"
 
 #include <ctype.h>
 #include <errno.h>

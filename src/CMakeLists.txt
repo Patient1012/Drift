@@ -7,23 +7,27 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
 set(DRIFT_SOURCES
-    main.c
-    driver.c
-    lexer.c
-    parser.c
-    codegen.c
-    x86.c
-    arm.c
-    toolchain.c
-    config.c
-    modules.c
+    core/main.c
+    core/driver.c
+    core/lexer.c
+    core/parser.c
+    core/analysis.c
+    codegen/codegen.c
+    codegen/x86.c
+    codegen/arm.c
+    toolchain/toolchain.c
+    toolchain/config.c
+    modules/modules.c
 )
 
 if(WIN32)
-    list(APPEND DRIFT_SOURCES platform_windows.c)
+    list(APPEND DRIFT_SOURCES toolchain/platform_windows.c)
 else()
-    list(APPEND DRIFT_SOURCES platform_posix.c)
+    list(APPEND DRIFT_SOURCES toolchain/platform_posix.c)
 endif()
+
+# Allow relative includes like "../core/drift.h" to resolve.
+target_include_directories(drift PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
 add_executable(drift ${DRIFT_SOURCES})
 

@@ -6,7 +6,7 @@
  * a shell command string.
  */
 
-#include "drift.h"
+#include "../core/drift.h"
 
 #include <windows.h>
 #include <direct.h>

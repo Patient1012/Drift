@@ -6,7 +6,7 @@
  * toolchain boundary.
  */
 
-#include "drift.h"
+#include "../core/drift.h"
 
 #include <ctype.h>
 #include <string.h>

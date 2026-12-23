@@ -21,7 +21,7 @@
  *   3. A "std" directory in the current working directory.
  */
 
-#include "drift.h"
+#include "../core/drift.h"
 #include "modules.h"
 
 #include <string.h>

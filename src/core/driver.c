@@ -14,7 +14,8 @@
  */
 
 #include "drift.h"
-#include "modules.h"
+#include "../modules/modules.h"
+#include <stdio.h>
 
 #include <ctype.h>
 #include <errno.h>

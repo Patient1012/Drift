@@ -19,7 +19,7 @@
  * visits the initializer (the loop counter declaration).
  */
 
-#include "drift.h"
+#include "../core/drift.h"
 #include <string.h>
 
 /* ================================================================

@@ -1,7 +1,7 @@
 #ifndef MODULES_H
 #define MODULES_H
 
-#include "drift.h"
+#include "../core/drift.h"
 
 /*
  * modules.h - module resolution for the Drift import system.

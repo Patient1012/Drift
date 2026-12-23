@@ -13,7 +13,7 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 
-#include "drift.h"
+#include "../core/drift.h"
 
 #include <dirent.h>
 #include <errno.h>

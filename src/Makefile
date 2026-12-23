@@ -1,16 +1,17 @@
 CC ?= cc
-CFLAGS ?= -std=c11 -Wall -Wextra -O2
+CFLAGS ?= -std=c11 -Wall -Wextra -O2 -I.
 
 # Language pipeline.
-COMMON_SRCS = main.c driver.c lexer.c parser.c analysis.c codegen.c x86.c arm.c \
-              toolchain.c config.c modules.c
+COMMON_SRCS = core/main.c core/driver.c core/lexer.c core/parser.c \
+              core/analysis.c codegen/codegen.c codegen/x86.c codegen/arm.c \
+              toolchain/toolchain.c toolchain/config.c modules/modules.c
 
 # Platform-specific process/path layer.
 ifeq ($(OS),Windows_NT)
-PLATFORM_SRCS = platform_windows.c
+PLATFORM_SRCS = toolchain/platform_windows.c
 BIN = drift.exe
 else
-PLATFORM_SRCS = platform_posix.c
+PLATFORM_SRCS = toolchain/platform_posix.c
 BIN = drift
 endif
 
@@ -18,7 +19,7 @@ SRCS = $(COMMON_SRCS) $(PLATFORM_SRCS)
 
 all: $(BIN) minicc
 
-$(BIN): $(SRCS) drift.h modules.h
+$(BIN): $(SRCS) core/drift.h modules/modules.h
 	$(CC) $(CFLAGS) -o $@ $(SRCS)
 
 # Keep the old executable name working for existing scripts.
