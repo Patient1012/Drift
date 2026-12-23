@@ -44,26 +44,7 @@ i32 main() {
 }
 ```
 
-## What Drift supports
-
-**Types:** `i8`, `i16`, `i32`, `char`, `bool`, `f32`, `f64`
-
-**Literals:** integers, floats (`1.5`, `2e3`, `1.5f`), characters (`'A'`),
-strings (`"hi"`), booleans (`true`/`false`)
-
-**Operators:** `+ - * /`, `< > == !=`
-
-**Statements:** variable declaration, assignment, `return`, `if`/`else`,
-`while`, `for ([type] name = init; cond; update)`, expression statements
-
-**Functions:** parameters, return values, calls to later-declared functions,
-recursion
-
-## What Drift does not support
-
-`i64`, unsigned types, `<=`, `>=`, `!`, `&&`, `||`, `%`, `void`,
-`var`/`const`, `elif`, arrays, `switch`, globals, string operations, a
-standard library, casts, multi-file compilation.
+## Why Drift
 
 ## CLI
 
