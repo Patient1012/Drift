@@ -60,10 +60,10 @@ typedef enum {
     TOK_I8,
     TOK_I16,
     TOK_I32,
+	TOK_I64,
     TOK_UI8,
     TOK_UI16,
     TOK_UI32,
-    TOK_I64,
     TOK_F32,
     TOK_F64,
     TOK_STR,
@@ -80,6 +80,8 @@ typedef enum {
     TOK_ELSE,
     TOK_WHILE,   /* while (cond) { ... } */
     TOK_FOR,     /* for (init; cond; update) { ... } */
+    TOK_BREAK,   /* break; - exit enclosing loop */
+    TOK_CONTINUE,/* continue; - next iteration of enclosing loop */
     TOK_RETURN,
     TOK_DEFER,   /* defer { ... } - deferred cleanup on scope exit */
     TOK_IMPORT,  /* import("module"); */
@@ -168,6 +170,7 @@ typedef enum {
     TYPE_I8,
     TYPE_I16,
     TYPE_I32,
+    TYPE_I64,
     TYPE_UI8,
     TYPE_UI16,
     TYPE_UI32,
@@ -259,6 +262,8 @@ typedef enum {
     NODE_IF,                    /* if (condition) { ... } else { ... } */
     NODE_WHILE,                 /* while (condition) { ... }   (new) */
     NODE_FOR,                   /* for (init; cond; update) { ... } (new) */
+    NODE_BREAK,                 /* break; - exit enclosing loop */
+    NODE_CONTINUE,              /* continue; - next iteration of enclosing loop */
     NODE_DEFER,                 /* defer { ... } - cleanup on scope exit (new) */
     NODE_IMPORT,                /* import("module", ...); */
     NODE_NAMESPACE_ACCESS,      /* namespace.identifier */

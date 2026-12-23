@@ -222,7 +222,7 @@ int is_float_type(Type type) {
 }
 
 int type_size(Type type) {
-    if (type == TYPE_F64 || type == TYPE_STR) {
+    if (type == TYPE_F64 || type == TYPE_STR || type == TYPE_I64) {
         return 8;
     }
     if (type == TYPE_STRUCT) {
@@ -253,6 +253,7 @@ const char *type_name(Type type) {
     case TYPE_UI8:  return "ui8";
     case TYPE_UI32: return "ui32";
     case TYPE_I16:  return "i16";
+    case TYPE_I64:  return "i64";
     case TYPE_UI16: return "ui16";
     case TYPE_CHAR: return "char";
     case TYPE_BOOL: return "bool";
@@ -303,7 +304,7 @@ TypeSpec parse_type_spec(void) {
     case TOK_F32:  spec.base = TYPE_F32; break;
     case TOK_F64:  spec.base = TYPE_F64; break;
     case TOK_I64:
-        error("type '%s' is not supported yet", token.name);
+        spec.base = TYPE_I64;
         break;
     case TOK_STR:
         spec.base = TYPE_STR;
@@ -914,6 +915,18 @@ struct ASTNode *parse_statement(void) {
         node->for_statement.body = parse_statement_or_block();
 
         return node;
+    }
+
+    if (token.type == TOK_BREAK) {
+        next_token();
+        expect(TOK_SEMI);
+        return new_node(NODE_BREAK);
+    }
+
+    if (token.type == TOK_CONTINUE) {
+        next_token();
+        expect(TOK_SEMI);
+        return new_node(NODE_CONTINUE);
     }
 
     int is_const = 0;

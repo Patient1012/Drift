@@ -41,6 +41,7 @@ typedef struct {
     int scope_count;
     int scope_capacity;
     struct ASTNode *current_function;
+    int loop_depth; /* >0 when inside a loop; break/continue require this */
 } Analyzer;
 
 static void push_scope(Analyzer *a) {
@@ -418,9 +419,11 @@ static void analyze_stmt(Analyzer *a, struct ASTNode *node) {
         break;
     case NODE_WHILE:
         analyze_expr(a, node->while_statement.condition);
+        a->loop_depth++;
         push_scope(a);
         analyze_stmt(a, node->while_statement.body);
         pop_scope(a);
+        a->loop_depth--;
         break;
     case NODE_FOR:
         push_scope(a);
@@ -430,9 +433,11 @@ static void analyze_stmt(Analyzer *a, struct ASTNode *node) {
         if (node->for_statement.condition) {
             analyze_expr(a, node->for_statement.condition);
         }
+        a->loop_depth++;
         if (node->for_statement.body) {
             analyze_stmt(a, node->for_statement.body);
         }
+        a->loop_depth--;
         if (node->for_statement.update) {
             analyze_stmt(a, node->for_statement.update);
         }
@@ -442,6 +447,16 @@ static void analyze_stmt(Analyzer *a, struct ASTNode *node) {
         /* Deferred cleanup bodies are analyzed for correctness.
          * They run when the enclosing scope exits. */
         analyze_stmt(a, node->defer_statement.body);
+        break;
+    case NODE_BREAK:
+        if (a->loop_depth <= 0) {
+            error_at(node->line, "break outside of loop");
+        }
+        break;
+    case NODE_CONTINUE:
+        if (a->loop_depth <= 0) {
+            error_at(node->line, "continue outside of loop");
+        }
         break;
     case NODE_BLOCK:
         for (i = 0; i < node->block.count; i++) {

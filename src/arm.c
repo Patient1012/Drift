@@ -40,6 +40,11 @@ static Type current_return_type;
 static void generate_arm_expression(struct ASTNode *node, Type wanted);
 static void generate_arm_statement(struct ASTNode *node);
 
+/* Current break/continue targets for nested loop statements. */
+static int break_label;
+static int continue_label;
+static int in_loop;
+
 /* Integer results live in w0; float results live in s0/d0. */
 static void emit_arm_convert(Type from, Type to) {
     if (from == to) {
@@ -54,18 +59,34 @@ static void emit_arm_convert(Type from, Type to) {
     }
 	else if (is_float_type(from)) {
         if (from == TYPE_F32) {
-            emit("    fcvtzs  w0, s0");
+            if (to == TYPE_I64) {
+                emit("    fcvtzs  x0, s0");
+            } else {
+                emit("    fcvtzs  w0, s0");
+            }
         }
 		else {
-            emit("    fcvtzs  w0, d0");
+            if (to == TYPE_I64) {
+                emit("    fcvtzs  x0, d0");
+            } else {
+                emit("    fcvtzs  w0, d0");
+            }
         }
     }
 	else if (is_float_type(to)) {
         if (to == TYPE_F32) {
-            emit("    scvtf   s0, w0");
+            if (from == TYPE_I64) {
+                emit("    scvtf   s0, x0");
+            } else {
+                emit("    scvtf   s0, w0");
+            }
         }
 		else {
-            emit("    scvtf   d0, w0");
+            if (from == TYPE_I64) {
+                emit("    scvtf   d0, x0");
+            } else {
+                emit("    scvtf   d0, w0");
+            }
         }
     }
 }
@@ -93,6 +114,9 @@ static void emit_arm_load_local(struct Local *local, Type wanted) {
         emit("    ldrb    w0, [x29, #-%d]", local->offset);
         break;
     case TYPE_STR:
+        emit("    ldr     x0, [x29, #-%d]", local->offset);
+        break;
+    case TYPE_I64:
         emit("    ldr     x0, [x29, #-%d]", local->offset);
         break;
     default:
@@ -125,6 +149,9 @@ static void emit_arm_store_local(struct Local *local) {
         emit("    strb    w0, [x29, #-%d]", local->offset);
         break;
     case TYPE_STR:
+        emit("    str     x0, [x29, #-%d]", local->offset);
+        break;
+    case TYPE_I64:
         emit("    str     x0, [x29, #-%d]", local->offset);
         break;
     default:
@@ -183,7 +210,22 @@ static void emit_arm_float_compare(DriftTokenType op, Type float_type) {
 static void generate_arm_expression(struct ASTNode *node, Type wanted) {
     switch (node->type) {
     case NODE_NUMBER:
-        if (node->number.value >= 0 && node->number.value <= 65535) {
+        if (wanted == TYPE_I64) {
+            uint64_t uval = (uint64_t)node->number.value;
+            emit("    movz    x0, #%u", (unsigned)(uval & 0xFFFFu));
+            if ((uval >> 16) & 0xFFFFu) {
+                emit("    movk    x0, #%u, lsl #16",
+                     (unsigned)((uval >> 16) & 0xFFFFu));
+            }
+            if ((uval >> 32) & 0xFFFFu) {
+                emit("    movk    x0, #%u, lsl #32",
+                     (unsigned)((uval >> 32) & 0xFFFFu));
+            }
+            if ((uval >> 48) & 0xFFFFu) {
+                emit("    movk    x0, #%u, lsl #48",
+                     (unsigned)((uval >> 48) & 0xFFFFu));
+            }
+        } else if (node->number.value >= 0 && node->number.value <= 65535) {
             emit("    mov     w0, #%d", node->number.value);
         }
 		else {
@@ -330,6 +372,7 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
     case NODE_BINARY: {
         Type operand_type = binary_operand_type(node);
         int operands_are_float = is_float_type(operand_type);
+        int operands_are_i64 = (operand_type == TYPE_I64);
         Type result_type;
 
         generate_arm_expression(node->binary.left, operand_type);
@@ -338,6 +381,9 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
         }
 		else if (operand_type == TYPE_F64) {
             emit("    str     d0, [sp, #-16]!");
+        }
+		else if (operands_are_i64) {
+            emit("    str     x0, [sp, #-16]!");
         }
 		else {
             emit("    str     w0, [sp, #-16]!");
@@ -352,6 +398,10 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
             emit("    fmov    d1, d0");
             emit("    ldr     d0, [sp], #16");
         }
+		else if (operands_are_i64) {
+            emit("    mov     x1, x0");
+            emit("    ldr     x0, [sp], #16");
+        }
 		else {
             emit("    mov     w1, w0");
             emit("    ldr     w0, [sp], #16");
@@ -362,7 +412,11 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
                 emit_arm_float_compare(node->binary.op, operand_type);
             }
 			else {
-                emit("    cmp     w0, w1");
+                if (operands_are_i64) {
+                    emit("    cmp     x0, x1");
+                } else {
+                    emit("    cmp     w0, w1");
+                }
                 switch (node->binary.op) {
                 case TOK_LT: emit("    cset    w0, lt"); break;
                 case TOK_GT: emit("    cset    w0, gt"); break;
@@ -373,47 +427,66 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
             }
             result_type = TYPE_I32;
         } else {
-            switch (node->binary.op) {
-            case TOK_PLUS:
-                if (operand_type == TYPE_F32) {
-                    emit("    fadd    s0, s0, s1");
-                }  
-                else if (operand_type == TYPE_F64) {
-                    emit("    fadd    d0, d0, d1");
-                } else {
-                    emit("    add     w0, w0, w1");
+            if (operands_are_i64) {
+                switch (node->binary.op) {
+                case TOK_PLUS:
+                    emit("    add     x0, x0, x1");
+                    break;
+                case TOK_MINUS:
+                    emit("    sub     x0, x0, x1");
+                    break;
+                case TOK_STAR:
+                    emit("    mul     x0, x0, x1");
+                    break;
+                case TOK_SLASH:
+                    emit("    sdiv    x0, x0, x1");
+                    break;
+                default:
+                    error("unknown binary operator");
                 }
-                break;
-            case TOK_MINUS:
-                if (operand_type == TYPE_F32) {
-                    emit("    fsub    s0, s0, s1");
-                }  
-                else if (operand_type == TYPE_F64) {
-                    emit("    fsub    d0, d0, d1");
-                } else {
-                    emit("    sub     w0, w0, w1");
+            } else {
+                switch (node->binary.op) {
+                case TOK_PLUS:
+                    if (operand_type == TYPE_F32) {
+                        emit("    fadd    s0, s0, s1");
+                    }  
+                    else if (operand_type == TYPE_F64) {
+                        emit("    fadd    d0, d0, d1");
+                    } else {
+                        emit("    add     w0, w0, w1");
+                    }
+                    break;
+                case TOK_MINUS:
+                    if (operand_type == TYPE_F32) {
+                        emit("    fsub    s0, s0, s1");
+                    }  
+                    else if (operand_type == TYPE_F64) {
+                        emit("    fsub    d0, d0, d1");
+                    } else {
+                        emit("    sub     w0, w0, w1");
+                    }
+                    break;
+                case TOK_STAR:
+                    if (operand_type == TYPE_F32) {
+                        emit("    fmul    s0, s0, s1");
+                    } else if (operand_type == TYPE_F64) {
+                        emit("    fmul    d0, d0, d1");
+                    } else {
+                        emit("    mul     w0, w0, w1");
+                    }
+                    break;
+                case TOK_SLASH:
+                    if (operand_type == TYPE_F32) {
+                        emit("    fdiv    s0, s0, s1");
+                    } else if (operand_type == TYPE_F64) {
+                        emit("    fdiv    d0, d0, d1");
+                    } else {
+                        emit("    sdiv    w0, w0, w1");
+                    }
+                    break;
+                default:
+                    error("unknown binary operator");
                 }
-                break;
-            case TOK_STAR:
-                if (operand_type == TYPE_F32) {
-                    emit("    fmul    s0, s0, s1");
-                } else if (operand_type == TYPE_F64) {
-                    emit("    fmul    d0, d0, d1");
-                } else {
-                    emit("    mul     w0, w0, w1");
-                }
-                break;
-            case TOK_SLASH:
-                if (operand_type == TYPE_F32) {
-                    emit("    fdiv    s0, s0, s1");
-                } else if (operand_type == TYPE_F64) {
-                    emit("    fdiv    d0, d0, d1");
-                } else {
-                    emit("    sdiv    w0, w0, w1");
-                }
-                break;
-            default:
-                error("unknown binary operator");
             }
             result_type = operand_type;
         }
@@ -493,6 +566,20 @@ static void generate_arm_statement(struct ASTNode *node) {
         defer_add(node->defer_statement.body);
         break;
 
+    case NODE_BREAK:
+        if (!in_loop) {
+            error_at(node->line, "break outside of loop");
+        }
+        emit("    b       .L%d", break_label);
+        break;
+
+    case NODE_CONTINUE:
+        if (!in_loop) {
+            error_at(node->line, "continue outside of loop");
+        }
+        emit("    b       .L%d", continue_label);
+        break;
+
     case NODE_RETURN:
         generate_arm_expression(node->return_statement.expression,
                                 current_return_type);
@@ -513,8 +600,12 @@ static void generate_arm_statement(struct ASTNode *node) {
 
         /* Save the return value, run deferred cleanups in LIFO order,
          * then restore the return value before returning. Defers may
-         * clobber w0/xmm0, so we spill the result to the stack. */
-        emit("    str     w0, [sp, #-16]!");
+         * clobber w0/x0, so we spill the result to the stack. */
+        if (current_return_type == TYPE_I64) {
+            emit("    str     x0, [sp, #-16]!");
+        } else {
+            emit("    str     w0, [sp, #-16]!");
+        }
         {
             int j;
             for (j = defer_count_get() - 1; j >= 0; j--) {
@@ -527,7 +618,11 @@ static void generate_arm_statement(struct ASTNode *node) {
                 }
             }
         }
-        emit("    ldr     w0, [sp], #16");
+        if (current_return_type == TYPE_I64) {
+            emit("    ldr     x0, [sp], #16");
+        } else {
+            emit("    ldr     w0, [sp], #16");
+        }
 
         emit("    mov     sp, x29");
         emit("    ldp     x29, x30, [sp], #16");
@@ -659,6 +754,13 @@ static void generate_arm_statement(struct ASTNode *node) {
     case NODE_WHILE: {
         int start_label = new_label();
         int end_label = new_label();
+        int saved_break = break_label;
+        int saved_continue = continue_label;
+        int saved_in_loop = in_loop;
+
+        break_label = end_label;
+        continue_label = start_label;
+        in_loop = 1;
 
         emit(".L%d:", start_label);
         generate_arm_expression(node->while_statement.condition, TYPE_I32);
@@ -672,6 +774,10 @@ static void generate_arm_statement(struct ASTNode *node) {
 
         emit("    b       .L%d", start_label);
         emit(".L%d:", end_label);
+
+        break_label = saved_break;
+        continue_label = saved_continue;
+        in_loop = saved_in_loop;
         break;
     }
 
@@ -682,7 +788,15 @@ static void generate_arm_statement(struct ASTNode *node) {
      */
     case NODE_FOR: {
         int start_label = new_label();
+        int update_label = new_label();
         int end_label = new_label();
+        int saved_break = break_label;
+        int saved_continue = continue_label;
+        int saved_in_loop = in_loop;
+
+        break_label = end_label;
+        continue_label = update_label;
+        in_loop = 1;
 
         generate_arm_statement(node->for_statement.initializer);
 
@@ -696,9 +810,14 @@ static void generate_arm_statement(struct ASTNode *node) {
                 node->for_statement.body->block.statements[i]);
         }
 
+        emit(".L%d:", update_label);
         generate_arm_statement(node->for_statement.update);
         emit("    b       .L%d", start_label);
         emit(".L%d:", end_label);
+
+        break_label = saved_break;
+        continue_label = saved_continue;
+        in_loop = saved_in_loop;
         break;
     }
 
