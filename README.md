@@ -11,7 +11,7 @@ cd src
 make
 ```
 
-This produces `./drift` (and a `./minicc` copy). Requires a system assembler
+This produces `./drift`. Requires a system assembler
 (`as` or `clang`) and a compiler-driver linker (`cc`, `clang`, or `gcc`).
 
 ## Quick start
