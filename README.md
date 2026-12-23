@@ -45,7 +45,13 @@ i32 main() {
 ```
 
 ## Why Drift
-
+### Simplicity
+- Drift is simple, no borrow checker to fight or OOP no worry about.
+## Readability
+- Drift is designed to be easily translated to English.
+- Minimal syntax.
+### ?
+---
 ## CLI
 
 ```text
