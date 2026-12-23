@@ -844,10 +844,14 @@ static void generate_x86_statement(struct ASTNode *node) {
         if (node->if_statement.else_body) {
             emit("    jmp     .L%d", end_label);
             emit(".L%d:", else_label);
-
-            for (i = 0; i < node->if_statement.else_body->block.count; i++) {
-                generate_x86_statement(
-                    node->if_statement.else_body->block.statements[i]);
+            if (node->if_statement.else_body->type == NODE_BLOCK) {
+                for (i = 0; i < node->if_statement.else_body->block.count; i++) {
+                    generate_x86_statement(
+                        node->if_statement.else_body->block.statements[i]);
+                }
+            } else {
+                /* elif chain: else_body is a nested NODE_IF */
+                generate_x86_statement(node->if_statement.else_body);
             }
         }
 

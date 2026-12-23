@@ -720,6 +720,33 @@ struct ASTNode *parse_block(void) {
 }
 
 /*
+ * Parse a statement body: either a brace-delimited block or a single
+ * statement wrapped in a NODE_BLOCK. This lets `if (c) return x;`,
+ * `while (c) x = x + 1;`, `for (...) return x;` etc. work without braces.
+ * The caller is responsible for consuming the closing brace when a block
+ * is used; the single-statement path consumes its own semicolon via
+ * parse_statement().
+ */
+static struct ASTNode *parse_statement_or_block(void) {
+    struct ASTNode *block;
+
+    if (token.type == TOK_LBRACE) {
+        expect(TOK_LBRACE);
+        block = parse_block();
+        expect(TOK_RBRACE);
+        return block;
+    }
+
+    block = new_node(NODE_BLOCK);
+    block->block.statements = (struct ASTNode **)allocate(
+        INITIAL_STATEMENT_CAPACITY * sizeof(struct ASTNode *));
+    block->block.count = 1;
+    block->block.capacity = INITIAL_STATEMENT_CAPACITY;
+    block->block.statements[0] = parse_statement();
+    return block;
+}
+
+/*
  * A statement is one complete action: return, if, while, for, a variable
  * declaration, an assignment, or an expression followed by a semicolon.
  */
@@ -743,16 +770,17 @@ struct ASTNode *parse_statement(void) {
         node->if_statement.condition = parse_expression();
         expect(TOK_RPAREN);
 
-        expect(TOK_LBRACE);
-        node->if_statement.then_body = parse_block();
-        expect(TOK_RBRACE);
+        node->if_statement.then_body = parse_statement_or_block();
 
         node->if_statement.else_body = NULL;
         if (token.type == TOK_ELSE) {
             next_token();
-            expect(TOK_LBRACE);
-            node->if_statement.else_body = parse_block();
-            expect(TOK_RBRACE);
+            if (token.type == TOK_IF) {
+                /* elif: else if (cond) { ... } chains as a nested if */
+                node->if_statement.else_body = parse_statement();
+            } else {
+                node->if_statement.else_body = parse_statement_or_block();
+            }
         }
 
         return node;
@@ -775,9 +803,7 @@ struct ASTNode *parse_statement(void) {
         node->while_statement.condition = parse_expression();
         expect(TOK_RPAREN);
 
-        expect(TOK_LBRACE);
-        node->while_statement.body = parse_block();
-        expect(TOK_RBRACE);
+        node->while_statement.body = parse_statement_or_block();
 
         return node;
     }
@@ -885,9 +911,7 @@ struct ASTNode *parse_statement(void) {
 
         expect(TOK_RPAREN);
 
-        expect(TOK_LBRACE);
-        node->for_statement.body = parse_block();
-        expect(TOK_RBRACE);
+        node->for_statement.body = parse_statement_or_block();
 
         return node;
     }
