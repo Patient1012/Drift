@@ -62,7 +62,6 @@ i32 main() {
     for (i32 i = 0; i < 100; i = i + 1) {
         if (i % 2 == 0) {
             total = total + i;
-        } else {
             continue;
         }
         if (total > 1000) break;
@@ -102,9 +101,6 @@ links, and reports any missing pieces via `drift doctor`.
 precedence. Set your target, assembler, linker, build directory, and debug
 mode per project or per invocation.
 
-### Portable C11, dependency-free
-**The compiler itself is plain C11 with no external dependencies beyond a system
-assembler and linker driver. Build it with `make` or CMake on any platform.**
 ---
 ## CLI
 
