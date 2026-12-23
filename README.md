@@ -71,12 +71,12 @@ i32 main() {
 }
 ```
 
-Braces are optional for single-statement bodies, and `else if` chains work
+Braces are optional for single-statement bodies, and `elif` chains work
 naturally:
 
 ```drift
 if (score < 50) return "fail";
-else if (score < 80) return "pass";
+elif (score < 80) return "pass";
 else return "distinction";
 ```
 
@@ -103,8 +103,8 @@ precedence. Set your target, assembler, linker, build directory, and debug
 mode per project or per invocation.
 
 ### Portable C11, dependency-free
-The compiler itself is plain C11 with no external dependencies beyond a system
-assembler and linker driver. Build it with `make` or CMake on any platform.
+**The compiler itself is plain C11 with no external dependencies beyond a system
+assembler and linker driver. Build it with `make` or CMake on any platform.**
 ---
 ## CLI
 
