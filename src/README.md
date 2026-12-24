@@ -9,19 +9,41 @@ frontend and backends; only process execution and path handling are
 platform-specific.
 
 ```
-main.c            program entry point (calls drift_main)
-driver.c          commands, option parsing, build/run/clean/doctor orchestration
-lexer.c           turns source text into tokens
-parser.c          turns tokens into an AST (including while/for loops)
-codegen.c         shared helpers: labels, locals, frame, type inference
-x86.c             x86-64 backend (including while/for codegen)
-arm.c             ARM64 backend (including while/for codegen)
-toolchain.c       host/target detection, tool discovery, assembler/linker invocation
-config.c          drift.toml and environment configuration
-platform_posix.c  POSIX paths, process execution, tool lookup
-platform_windows.c Windows paths, CreateProcess, tool lookup
-drift.h           shared types and declarations
+core/
+  main.c            program entry point (calls drift_main)
+  driver.c          commands, option parsing, build/run/clean/doctor orchestration
+  lexer.c           turns source text into tokens
+  parser.c          turns tokens into an AST (including while/for loops)
+  analysis.c        compile-time ownership and lifetime diagnostics
+  drift.h           shared types and declarations
+codegen/
+  codegen.c         shared helpers: labels, locals, frame, type inference
+  x86.c             x86-64 backend (including while/for codegen)
+  arm.c             ARM64 backend (including while/for codegen)
+modules/
+  modules.c         stdlib discovery and .drf interface prototype loading
+runtime/
+  runtime.h         C ABI declarations implemented by runtime components
+  runtime_registry.c component registry, selection, caching, C compilation
+  io/io.c           portable std.io implementation
+  os/os.h           operating-system write boundary
+  os/linux/io.c     Linux write(2) implementation
+  os/macos/         port status (not implemented)
+  os/windows/       port status (not implemented)
+std/
+  io.drf            std.io interface prototypes
+toolchain/
+  toolchain.c       host/target detection, tool discovery, assemble/link invocation
+  config.c          drift.toml and environment configuration
+  platform_posix.c  POSIX paths, process execution, tool lookup
+  platform_windows.c Windows paths, CreateProcess, tool lookup
 ```
+
+Stdlib interfaces live in `std/*.drf` as prototypes (for example,
+`void io.println(str text);`). The compiler parses them to know the mangled
+symbol (`io_println`) and signature, and selects runtime components only for
+symbols the program actually calls. See `docs/runtime.md` for the runtime
+architecture, caching, and supported targets.
 
 ## Requirements
 
@@ -182,7 +204,13 @@ build/
   program.s       generated assembly (kept with --keep-intermediates)
   program.o       object file (ELF/Mach-O; .obj on COFF)
   program         executable (program.exe on Windows)
+  runtime/
+    <triple>/     cached runtime component objects (only when needed)
 ```
+
+Programs that do not call stdlib functions do not compile or link any runtime
+objects. For programs that do, `DRIFT_STDLIB_DIR` and `DRIFT_RUNTIME_DIR`
+override the compiler-relative `std/` and `runtime/` directories.
 
 `run` builds in a temporary directory and removes it afterwards, so a plain
 `drift run` does not leave build output behind. Passing
@@ -230,7 +258,7 @@ Environment variables override `drift.toml`:
 ```text
 DRIFT_TARGET_OS, DRIFT_TARGET_ARCH, DRIFT_ASSEMBLER, DRIFT_LINKER,
 DRIFT_BUILD_DIR, DRIFT_OUTPUT_NAME, DRIFT_KEEP_INTERMEDIATES,
-DRIFT_DEBUG, DRIFT_CONFIG
+DRIFT_DEBUG, DRIFT_CONFIG, DRIFT_STDLIB_DIR, DRIFT_RUNTIME_DIR
 ```
 
 Command-line options override both. Precedence is:
@@ -249,6 +277,11 @@ Actual linking and execution of a foreign target still require that target's
 sysroot, runtime libraries, and linker. In those cases `drift doctor` reports
 cross-compilation and warns that a matching sysroot/toolchain must be
 available. Drift does not bundle or download a cross toolchain.
+
+Runtime components are currently implemented for Linux only. Calling
+`std.io` on a macOS or Windows target is rejected during `drift build` with a
+diagnostic naming the unsupported target OS, rather than emitting an
+executable with unresolved symbols. See `docs/runtime.md`.
 
 Windows support is native only: the compiler emits COFF and links with the
 Windows C runtime through `clang`/`gcc`/`cc`. The x86-64 backend uses its own

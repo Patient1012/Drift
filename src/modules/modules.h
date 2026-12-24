@@ -34,9 +34,9 @@ int module_resolve(const char *module_name, char *out_path, size_t out_size);
 int module_is_imported(const char *name);
 
 /*
- * Initialise the standard library directory from the compiler executable
- * location and environment. Called once at startup.
+ * Initialise the standard library directory from the environment or relative
+ * to the compiler executable. Called once at startup.
  */
-void module_init_stdlib_directory(void);
+void module_init_stdlib_directory(const char *compiler_path);
 
 #endif /* MODULES_H */

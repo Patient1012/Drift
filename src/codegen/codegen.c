@@ -40,6 +40,9 @@ void (*fatal_cleanup)(void); /* optional temp-file cleanup on error */
 
 struct ASTNode *program_root; /* the whole parsed program */
 
+ImportedFunction imported_functions[MAX_IMPORTED_FUNCTIONS];
+int imported_function_count = 0;
+
 Local *locals;		/* dynamically allocated array */
 int local_count;	/* how many locals are currently registered */
 int local_capacity; /* current capacity of the locals array */
@@ -246,6 +249,52 @@ struct ASTNode *find_function(const char *name) {
 	return NULL;
 }
 
+ImportedFunction *find_imported_function(const char *name) {
+	int i;
+	for (i = 0; i < imported_function_count; i++) {
+		if (strcmp(imported_functions[i].name, name) == 0) {
+			return &imported_functions[i];
+		}
+	}
+	return NULL;
+}
+
+int find_function_signature(const char *name, FunctionSignature *out) {
+	struct ASTNode *function;
+	ImportedFunction *imported;
+	int i;
+
+	if (!out) {
+		return 0;
+	}
+	memset(out, 0, sizeof(*out));
+
+	imported = find_imported_function(name);
+	if (imported) {
+		out->return_type = imported->return_type;
+		out->parameter_count = imported->parameter_count;
+		for (i = 0; i < imported->parameter_count &&
+			i < MAX_IMPORTED_PARAMS; i++) {
+			out->parameter_types[i] = imported->parameter_types[i];
+		}
+		return 1;
+	}
+
+	function = find_function(name);
+	if (!function) {
+		return 0;
+	}
+	out->return_type = function->function.return_type;
+	out->return_is_heap = function->function.return_is_heap;
+	out->return_pointer_depth = function->function.return_pointer_depth;
+	out->parameter_count = function->function.parameter_count;
+	for (i = 0; i < function->function.parameter_count &&
+		i < MAX_IMPORTED_PARAMS; i++) {
+		out->parameter_types[i] = function->function.parameter_types[i];
+	}
+	return 1;
+}
+
 /* ================================================================
  * LIGHTWEIGHT TYPE INFERENCE
  * ================================================================ */
@@ -261,7 +310,7 @@ int is_comparison_op(DriftTokenType op) {
  */
 Type infer_type(struct ASTNode *node) {
 	struct Local *local;
-	struct ASTNode *function;
+	FunctionSignature signature;
 
 	switch (node->type) {
 	case NODE_FNUMBER:
@@ -273,17 +322,28 @@ Type infer_type(struct ASTNode *node) {
 	case NODE_IDENTIFIER:
 		local = find_local(node->identifier.name);
 		return local ? local->type : TYPE_I32;
-	case NODE_NAMESPACE_ACCESS:
+	case NODE_NAMESPACE_ACCESS: {
+		char qualified[MAX_NAME * 2];
+		snprintf(qualified, sizeof(qualified), "%s.%s",
+			node->namespace_access.namespace, node->namespace_access.name);
+		if (find_function_signature(qualified, &signature)) {
+			return signature.return_type;
+		}
 		/* A qualified identifier resolves to the bare name's type. */
-		function = find_function(node->namespace_access.name);
-		return function ? function->function.return_type : TYPE_I32;
+		if (find_function_signature(node->namespace_access.name, &signature)) {
+			return signature.return_type;
+		}
+		return TYPE_I32;
+	}
 	case NODE_CALL: {
 		/* move() returns the same type as its argument */
 		if (strcmp(node->call.name, "move") == 0 && node->call.argument_count == 1) {
 			return infer_type(node->call.arguments[0]);
 		}
-		function = find_function(node->call.name);
-		return function ? function->function.return_type : TYPE_I32;
+		if (find_function_signature(node->call.name, &signature)) {
+			return signature.return_type;
+		}
+		return TYPE_I32;
 	}
 	case NODE_BINARY:
 		if (is_comparison_op(node->binary.op)) {
@@ -347,12 +407,13 @@ Type binary_operand_type(struct ASTNode *node) {
 
 /* The declared type of the n-th argument of a call, or i32 if unknown. */
 Type call_argument_type(struct ASTNode *call, int index) {
-	struct ASTNode *function = find_function(call->call.name);
+	FunctionSignature signature;
 
-	if (!function || index >= function->function.parameter_count) {
+	if (!find_function_signature(call->call.name, &signature) ||
+		index >= signature.parameter_count) {
 		return TYPE_I32;
 	}
-	return function->function.parameter_types[index];
+	return signature.parameter_types[index];
 }
 
 /* ================================================================

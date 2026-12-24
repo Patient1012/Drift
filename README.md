@@ -44,13 +44,26 @@ i32 main() {
 }
 ```
 
+Printing to stdout uses the optional standard library and runtime:
+
+```drift
+import("std.io");
+
+void main() {
+    io.println("Hello, world!");
+    io.print("Enter something: ");
+}
+```
+
 ## Why Drift
 
-### Zero overhead, zero runtime
+### Native code, minimal opt-in runtime
 Drift compiles straight to native machine code — x86-64 or ARM64 assembly,
 assembled and linked with your system tools. No garbage collector, no virtual
-machine, no runtime to ship. Your program is a small, standalone executable
-that starts instantly and uses exactly the memory it needs.
+machine. Programs that do not call stdlib functions link without any Drift
+runtime objects. When a program calls `std.io`, only the required C runtime
+component is compiled and linked in; see [docs/runtime.md](docs/runtime.md)
+for the current targets and ABI.
 
 ### Syntax you can read at a glance
 C-inspired, deliberately small. There's no borrow checker to fight, no class
@@ -83,9 +96,10 @@ zero-extended; floating-point follows binary32/binary64 semantics with IEEE
 754 NaN handling. No silent surprises.
 
 ### Build for any target from one compiler
-Cross-compile for Linux, macOS, or Windows on x86-64 or ARM64 with
-`--target-os` and `--target-arch`. Drift detects your toolchain, assembles,
-links, and reports any missing pieces via `drift doctor`.
+Generate x86-64 or ARM64 assembly for Linux, macOS, or Windows with
+`--target-os` and `--target-arch`; `drift doctor` reports the detected
+toolchain. Runtime components are currently implemented and verified only for
+Linux x86-64; macOS and Windows runtime linking is not yet supported.
 
 ### Configure once, build everywhere
 `drift.toml` plus environment variables plus command-line flags — with clear
@@ -112,7 +126,7 @@ cd src
 make test
 ```
 
-Runs the end-to-end Python suite (49 tests) against the real `drift` binary.
+Runs the end-to-end Python suite (61 tests) against the real `drift` binary.
 
 ## License
 

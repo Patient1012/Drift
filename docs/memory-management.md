@@ -47,6 +47,15 @@ The analyzer (`src/analysis.c`) reports:
 - heap-owned value leaking (not freed/moved before scope end)
 - overwrite of owned heap value without free/move
 
+## String literals and runtime calls
+
+String literals are static, NUL-terminated byte sequences in read-only data.
+All current runtime string parameters are borrowed `const char *` values: the
+runtime never allocates, mutates, or frees them, and the caller retains
+ownership. There is no explicit string length in the current representation;
+a NUL byte terminates the string. Explicit lengths belong to a future string
+representation milestone. See `runtime.md` for the runtime ABI.
+
 ## Limitations
 
 - Scalar heap allocations only (`T!`); heap arrays/structs not implemented.

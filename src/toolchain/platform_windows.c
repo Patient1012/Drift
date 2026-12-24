@@ -89,6 +89,14 @@ int platform_file_exists(const char *path) {
     return attributes != INVALID_FILE_ATTRIBUTES;
 }
 
+long long platform_file_mtime(const char *path) {
+    struct _stat status;
+    if (!path || _stat(path, &status) != 0) {
+        return -1;
+    }
+    return (long long)status.st_mtime * 1000000000LL;
+}
+
 int platform_is_executable(const char *path) {
     DWORD attributes;
     if (!path || path[0] == '\0') {

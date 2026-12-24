@@ -15,6 +15,7 @@
 
 #include "drift.h"
 #include "../modules/modules.h"
+#include "../runtime/runtime_registry.h"
 #include <stdio.h>
 
 #include <ctype.h>
@@ -158,7 +159,7 @@ static void print_help(FILE *stream) {
 "Environment variables:\n"
 "  DRIFT_TARGET_OS, DRIFT_TARGET_ARCH, DRIFT_ASSEMBLER, DRIFT_LINKER,\n"
 "  DRIFT_BUILD_DIR, DRIFT_OUTPUT_NAME, DRIFT_KEEP_INTERMEDIATES,\n"
-"  DRIFT_DEBUG, DRIFT_CONFIG\n",
+"  DRIFT_DEBUG, DRIFT_CONFIG, DRIFT_STDLIB_DIR, DRIFT_RUNTIME_DIR\n",
             DRIFT_VERSION);
 }
 
@@ -499,7 +500,8 @@ static void set_target_globals(const Toolchain *toolchain) {
     target_is_elf = target_object_format == DRIFT_FORMAT_ELF;
 }
 
-static int compile_to_assembly(const char *input_path, const char *output_path) {
+static int compile_to_assembly(const char *input_path, const char *output_path,
+                               struct ASTNode **program_out) {
     char *source_buffer;
     struct ASTNode *program;
     FILE *assembly_stream = stdout;
@@ -563,6 +565,9 @@ static int compile_to_assembly(const char *input_path, const char *output_path) 
                 return -1;
             }
         }
+
+        /* Load function prototypes exported by the resolved modules. */
+        module_load_interfaces();
     }
 
     /* Ownership/lifetime checks (compile-time). */
@@ -581,6 +586,9 @@ static int compile_to_assembly(const char *input_path, const char *output_path) 
             source_path = NULL;
             return -1;
         }
+    }
+    if (program_out) {
+        *program_out = program;
     }
     free(source_buffer);
     source_path = NULL;
@@ -732,7 +740,13 @@ static int build_executable(const char *input, const DriftConfig *config,
     char assembly_path[DRIFT_MAX_PATH];
     char object_path[DRIFT_MAX_PATH];
     char executable_path[DRIFT_MAX_PATH];
+    char error[DRIFT_MAX_MESSAGE];
+    const char *object_paths[MAX_RUNTIME_OBJECTS + 1];
+    RuntimePlan runtime_plan;
+    struct ASTNode *program = NULL;
     ProcessResult result;
+    int object_count = 0;
+    int i;
 
     if (validate_toolchain(toolchain) != 0) {
         return -1;
@@ -756,7 +770,7 @@ static int build_executable(const char *input, const DriftConfig *config,
         toolchain_print_selection(toolchain, stdout);
     }
 
-    if (compile_to_assembly(input, assembly_path) != 0) {
+    if (compile_to_assembly(input, assembly_path, &program) != 0) {
         return -1;
     }
 
@@ -779,8 +793,22 @@ static int build_executable(const char *input, const DriftConfig *config,
     }
     platform_free_process(&result);
 
-    if (toolchain_link(toolchain, object_path, executable_path,
-                       &result, NULL, 0) != 0) {
+    object_paths[object_count++] = object_path;
+    if (runtime_plan_build(program, toolchain, config, &runtime_plan,
+                           error, sizeof(error)) != 0) {
+        fprintf(stderr, "drift: error: %s\n", error);
+        if (!config->keep_intermediates) {
+            remove(assembly_path);
+            remove(object_path);
+        }
+        return -1;
+    }
+    for (i = 0; i < runtime_plan.count; i++) {
+        object_paths[object_count++] = runtime_plan.paths[i];
+    }
+
+    if (toolchain_link(toolchain, object_paths, object_count,
+                       executable_path, &result, NULL, 0) != 0) {
         print_tool_failure("linker", result.exit_code, &result);
         platform_free_process(&result);
         if (!config->keep_intermediates) {
@@ -824,7 +852,7 @@ static int command_compile(const Options *options, const Toolchain *toolchain) {
             return 1;
         }
     }
-    if (compile_to_assembly(options->input, output_path) != 0) {
+    if (compile_to_assembly(options->input, output_path, NULL) != 0) {
         return 1;
     }
     if (output_path && strcmp(output_path, "-") != 0) {
@@ -863,7 +891,7 @@ static int command_emit_asm(const Options *options,
             return 1;
         }
     }
-    if (compile_to_assembly(options->input, output_path) != 0) {
+    if (compile_to_assembly(options->input, output_path, NULL) != 0) {
         return 1;
     }
     if (strcmp(output_path, "-") != 0) {
@@ -1072,7 +1100,8 @@ int drift_main(int argc, char **argv) {
         return 1;
     }
 
-    module_init_stdlib_directory();
+    module_init_stdlib_directory(argv[0]);
+    runtime_init_directory(argv[0]);
 
     switch (options.command) {
     case COMMAND_COMPILE:

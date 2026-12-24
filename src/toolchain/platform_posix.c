@@ -100,6 +100,20 @@ int platform_file_exists(const char *path) {
     return path && stat(path, &status) == 0;
 }
 
+long long platform_file_mtime(const char *path) {
+    struct stat status;
+    if (!path || stat(path, &status) != 0) {
+        return -1;
+    }
+#if defined(__APPLE__)
+    return (long long)status.st_mtimespec.tv_sec * 1000000000LL +
+           (long long)status.st_mtimespec.tv_nsec;
+#else
+    return (long long)status.st_mtim.tv_sec * 1000000000LL +
+           (long long)status.st_mtim.tv_nsec;
+#endif
+}
+
 int platform_is_executable(const char *path) {
     struct stat status;
     if (!path || stat(path, &status) != 0) {

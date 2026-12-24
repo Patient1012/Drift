@@ -547,12 +547,14 @@ static void generate_x86_expression(struct ASTNode *node, Type wanted) {
     case NODE_CALL: {
         const char *integer_registers[] =
             {"rdi", "rsi", "rdx", "rcx", "r8", "r9"};
-        struct ASTNode *function = find_function(node->call.name);
-        Type return_type =
-            function ? function->function.return_type : TYPE_I32;
+        FunctionSignature signature;
+        Type return_type;
         int integer_index = 0;
         int float_index = 0;
         int i;
+
+        return_type = find_function_signature(node->call.name, &signature)
+                          ? signature.return_type : TYPE_I32;
 
         if (strcmp(node->call.name, "move") == 0) {
             if (node->call.argument_count != 1) {
@@ -620,7 +622,7 @@ static void generate_x86_expression(struct ASTNode *node, Type wanted) {
 
         emit("    xor     eax, eax");
         {
-            char mangled[MAX_NAME];
+            char mangled[MAX_NAME * 2];
             mangle_symbol(node->call.name, mangled, sizeof(mangled));
             emit("    call    %s", platform_symbol(mangled));
         }
@@ -786,21 +788,15 @@ static void generate_x86_statement(struct ASTNode *node) {
 
     case NODE_ASSIGN: {
         if (node->assign.has_field) {
-            /* struct.field = expr */
+            /* struct.field = expr (or +=, -=, *=, /=) */
             struct Local *local = NULL;
             int field_i;
             int field_offset = 0;
             Type field_type = TYPE_I32;
             int addr_offset;
+            int is_compound = node->assign.op != TOK_ASSIGN;
 
-            /* We need the object as an identifier. Since the parser only
-             * supports identifier.field = expr, we create a temporary. */
-            generate_x86_expression(node->assign.expression, TYPE_I32);
-            emit("    push    rax");
-
-            /* Look up the struct variable by name. The name is stored in
-             * node->assign.name but we don't have an AST node for it.
-             * We need to find the local directly. */
+            /* Look up the struct variable by name. */
             local = find_local(node->assign.name);
             if (!local) {
                 error_at(node->line, "undefined variable '%s'",
@@ -828,30 +824,138 @@ static void generate_x86_statement(struct ASTNode *node) {
             }
 
             addr_offset = local->offset - field_offset;
-            emit("    pop     rax");
 
-            switch (field_type) {
-            case TYPE_F64:
-                emit("    movsd   QWORD PTR [rbp-%d], xmm0", addr_offset);
-                break;
-            case TYPE_F32:
-                emit("    movss   DWORD PTR [rbp-%d], xmm0", addr_offset);
-                break;
-            case TYPE_I8:
-            case TYPE_CHAR:
-            case TYPE_UI8:
-                emit("    mov     BYTE PTR [rbp-%d], al", addr_offset);
-                break;
-            case TYPE_I16:
-            case TYPE_UI16:
-                emit("    mov     WORD PTR [rbp-%d], ax", addr_offset);
-                break;
-            case TYPE_STR:
-                emit("    mov     QWORD PTR [rbp-%d], rax", addr_offset);
-                break;
-            default:
-                emit("    mov     DWORD PTR [rbp-%d], eax", addr_offset);
-                break;
+            if (is_compound) {
+                /* Load current field value */
+                switch (field_type) {
+                case TYPE_F64:
+                    emit("    movsd   xmm0, QWORD PTR [rbp-%d]", addr_offset);
+                    break;
+                case TYPE_F32:
+                    emit("    movss   xmm0, DWORD PTR [rbp-%d]", addr_offset);
+                    break;
+                case TYPE_I16:
+                    emit("    movsx   eax, WORD PTR [rbp-%d]", addr_offset);
+                    break;
+                case TYPE_UI16:
+                    emit("    movzx   eax, WORD PTR [rbp-%d]", addr_offset);
+                    break;
+                case TYPE_I8:
+                case TYPE_CHAR:
+                    emit("    movsx   eax, BYTE PTR [rbp-%d]", addr_offset);
+                    break;
+                case TYPE_UI8:
+                    emit("    movzx   eax, BYTE PTR [rbp-%d]", addr_offset);
+                    break;
+                default:
+                    emit("    mov     eax, DWORD PTR [rbp-%d]", addr_offset);
+                    break;
+                }
+
+                if (is_float_type(field_type)) {
+                    emit("    sub     rsp, 8");
+                    if (field_type == TYPE_F32) {
+                        emit("    movss   DWORD PTR [rsp], xmm0");
+                    } else {
+                        emit("    movsd   QWORD PTR [rsp], xmm0");
+                    }
+                } else {
+                    emit("    push    rax");
+                }
+
+                generate_x86_expression(node->assign.expression, field_type);
+
+                if (is_float_type(field_type)) {
+                    if (field_type == TYPE_F32) {
+                        emit("    movss   xmm1, xmm0");
+                        emit("    movss   xmm0, DWORD PTR [rsp]");
+                    } else {
+                        emit("    movsd   xmm1, xmm0");
+                        emit("    movsd   xmm0, QWORD PTR [rsp]");
+                    }
+                    emit("    add     rsp, 8");
+                } else {
+                    emit("    mov     ecx, eax");
+                    emit("    pop     rax");
+                }
+
+                switch (node->assign.op) {
+                case TOK_PLUS_ASSIGN:
+                    if (field_type == TYPE_F32) emit("    addss   xmm0, xmm1");
+                    else if (field_type == TYPE_F64) emit("    addsd   xmm0, xmm1");
+                    else emit("    add     eax, ecx");
+                    break;
+                case TOK_MINUS_ASSIGN:
+                    if (field_type == TYPE_F32) emit("    subss   xmm0, xmm1");
+                    else if (field_type == TYPE_F64) emit("    subsd   xmm0, xmm1");
+                    else emit("    sub     eax, ecx");
+                    break;
+                case TOK_STAR_ASSIGN:
+                    if (field_type == TYPE_F32) emit("    mulss   xmm0, xmm1");
+                    else if (field_type == TYPE_F64) emit("    mulsd   xmm0, xmm1");
+                    else emit("    imul    eax, ecx");
+                    break;
+                case TOK_SLASH_ASSIGN:
+                    if (field_type == TYPE_F32) emit("    divss   xmm0, xmm1");
+                    else if (field_type == TYPE_F64) emit("    divsd   xmm0, xmm1");
+                    else { emit("    cdq"); emit("    idiv    ecx"); }
+                    break;
+                default:
+                    error("unknown compound assignment operator");
+                }
+
+                switch (field_type) {
+                case TYPE_F64:
+                    emit("    movsd   QWORD PTR [rbp-%d], xmm0", addr_offset);
+                    break;
+                case TYPE_F32:
+                    emit("    movss   DWORD PTR [rbp-%d], xmm0", addr_offset);
+                    break;
+                case TYPE_I8:
+                case TYPE_CHAR:
+                case TYPE_UI8:
+                    emit("    mov     BYTE PTR [rbp-%d], al", addr_offset);
+                    break;
+                case TYPE_I16:
+                case TYPE_UI16:
+                    emit("    mov     WORD PTR [rbp-%d], ax", addr_offset);
+                    break;
+                default:
+                    emit("    mov     DWORD PTR [rbp-%d], eax", addr_offset);
+                    break;
+                }
+            } else {
+                /* Simple assignment */
+                generate_x86_expression(node->assign.expression, TYPE_I32);
+                emit("    push    rax");
+
+                addr_offset = local->offset - field_offset;
+
+                emit("    pop     rax");
+
+                switch (field_type) {
+                case TYPE_F64:
+                    emit("    movsd   QWORD PTR [rbp-%d], xmm0", addr_offset);
+                    break;
+                case TYPE_F32:
+                    emit("    movss   DWORD PTR [rbp-%d], xmm0", addr_offset);
+                    break;
+                case TYPE_I8:
+                case TYPE_CHAR:
+                case TYPE_UI8:
+                    emit("    mov     BYTE PTR [rbp-%d], al", addr_offset);
+                    break;
+                case TYPE_I16:
+                case TYPE_UI16:
+                    emit("    mov     WORD PTR [rbp-%d], ax", addr_offset);
+                    break;
+                case TYPE_STR:
+                    emit("    mov     QWORD PTR [rbp-%d], rax", addr_offset);
+                    break;
+                default:
+                    emit("    mov     DWORD PTR [rbp-%d], eax", addr_offset);
+                    break;
+                }
             }
         } else {
             struct Local *local = find_local(node->assign.name);
@@ -859,8 +963,91 @@ static void generate_x86_statement(struct ASTNode *node) {
                 error_at(node->line, "undefined variable '%s'",
                          node->assign.name);
             }
-            generate_x86_expression(node->assign.expression, local->type);
-            emit_x86_store_local(local);
+            if (node->assign.op != TOK_ASSIGN) {
+                /* Compound assignment: var op= expr */
+                Type operand_type = local->type;
+                int operands_are_float = is_float_type(operand_type);
+                int operands_are_i64 = (operand_type == TYPE_I64);
+
+                /* Load current value of the variable */
+                emit_x86_load_local(local, operand_type);
+
+                if (operands_are_float) {
+                    emit("    sub     rsp, 8");
+                    if (operand_type == TYPE_F32) {
+                        emit("    movss   DWORD PTR [rsp], xmm0");
+                    } else {
+                        emit("    movsd   QWORD PTR [rsp], xmm0");
+                    }
+                } else {
+                    emit("    push    rax");
+                }
+
+                /* Evaluate the right-hand side */
+                generate_x86_expression(node->assign.expression, operand_type);
+
+                if (operands_are_float) {
+                    if (operand_type == TYPE_F32) {
+                        emit("    movss   xmm1, xmm0");
+                        emit("    movss   xmm0, DWORD PTR [rsp]");
+                    } else {
+                        emit("    movsd   xmm1, xmm0");
+                        emit("    movsd   xmm0, QWORD PTR [rsp]");
+                    }
+                    emit("    add     rsp, 8");
+                } else {
+                    if (operands_are_i64) {
+                        emit("    mov     rcx, rax");
+                    } else {
+                        emit("    mov     ecx, eax");
+                    }
+                    emit("    pop     rax");
+                }
+
+                /* Perform the operation */
+                if (operands_are_i64) {
+                    switch (node->assign.op) {
+                    case TOK_PLUS_ASSIGN: emit("    add     rax, rcx"); break;
+                    case TOK_MINUS_ASSIGN: emit("    sub     rax, rcx"); break;
+                    case TOK_STAR_ASSIGN: emit("    imul    rax, rcx"); break;
+                    case TOK_SLASH_ASSIGN: emit("    cqo"); emit("    idiv    rcx"); break;
+                    default: error("unknown compound assignment operator");
+                    }
+                } else if (operands_are_float) {
+                    switch (node->assign.op) {
+                    case TOK_PLUS_ASSIGN:
+                        emit(operand_type == TYPE_F32 ? "    addss   xmm0, xmm1"
+                                                       : "    addsd   xmm0, xmm1");
+                        break;
+                    case TOK_MINUS_ASSIGN:
+                        emit(operand_type == TYPE_F32 ? "    subss   xmm0, xmm1"
+                                                       : "    subsd   xmm0, xmm1");
+                        break;
+                    case TOK_STAR_ASSIGN:
+                        emit(operand_type == TYPE_F32 ? "    mulss   xmm0, xmm1"
+                                                       : "    mulsd   xmm0, xmm1");
+                        break;
+                    case TOK_SLASH_ASSIGN:
+                        emit(operand_type == TYPE_F32 ? "    divss   xmm0, xmm1"
+                                                       : "    divsd   xmm0, xmm1");
+                        break;
+                    default: error("unknown compound assignment operator");
+                    }
+                } else {
+                    switch (node->assign.op) {
+                    case TOK_PLUS_ASSIGN: emit("    add     eax, ecx"); break;
+                    case TOK_MINUS_ASSIGN: emit("    sub     eax, ecx"); break;
+                    case TOK_STAR_ASSIGN: emit("    imul    eax, ecx"); break;
+                    case TOK_SLASH_ASSIGN: emit("    cdq"); emit("    idiv    ecx"); break;
+                    default: error("unknown compound assignment operator");
+                    }
+                }
+
+                emit_x86_store_local(local);
+            } else {
+                generate_x86_expression(node->assign.expression, local->type);
+                emit_x86_store_local(local);
+            }
         }
         break;
     }
@@ -1139,10 +1326,11 @@ void generate_x86_program(struct ASTNode *program) {
     emit("    .text");
 
     for (i = 0; i < program->program.function_count; i++) {
-        if (program->program.functions[i]->type == NODE_STRUCT_DECL) {
+        struct ASTNode *function = program->program.functions[i];
+        if (function->type == NODE_STRUCT_DECL || !function->function.body) {
             continue;
         }
-        generate_x86_function(program->program.functions[i]);
+        generate_x86_function(function);
     }
 
     if (float_literal_count > 0 || string_literal_count > 0) {

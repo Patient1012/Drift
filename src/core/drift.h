@@ -35,6 +35,7 @@
 #define MAX_FLOAT_LITERALS 128
 #define MAX_MODULES 64
 #define MAX_IMPORTS 16
+#define MAX_RUNTIME_OBJECTS 16
 #define STACK_ALIGNMENT 16
 
 /* Initial capacities for dynamically grown arrays. */
@@ -83,6 +84,7 @@ typedef enum {
     TOK_BREAK,   /* break; - exit enclosing loop */
     TOK_CONTINUE,/* continue; - next iteration of enclosing loop */
     TOK_RETURN,
+    TOK_VOID,    /* void return type */
     TOK_DEFER,   /* defer { ... } - deferred cleanup on scope exit */
     TOK_IMPORT,  /* import("module"); */
     TOK_BOOL,
@@ -102,6 +104,12 @@ typedef enum {
     TOK_MINUS,
     TOK_STAR,
     TOK_SLASH,
+
+    /* compound assignment */
+    TOK_PLUS_ASSIGN,   /* += */
+    TOK_MINUS_ASSIGN,  /* -= */
+    TOK_STAR_ASSIGN,   /* *= */
+    TOK_SLASH_ASSIGN,  /* /= */
 
     /* comparison */
     TOK_LT,
@@ -167,6 +175,7 @@ extern void restore_lexer(LexerState state);
  * IEEE binary64 in an 8-byte slot.
  */
 typedef enum {
+    TYPE_VOID,
     TYPE_I8,
     TYPE_I16,
     TYPE_I32,
@@ -382,6 +391,7 @@ struct ASTNode {
 
         /* NODE_ASSIGN */
         struct {
+            DriftTokenType op;       /* TOK_ASSIGN (=) or a compound assignment op */
             char name[MAX_NAME];
             char field[MAX_NAME];    /* field name for struct.field = expr */
             int has_field;           /* 1 if this is a struct field assignment */
@@ -678,6 +688,40 @@ extern Local *add_local_desc(const char *name, Type type, int pointer_depth, int
 /* Find a function declaration so its signature can be used at call sites. */
 extern struct ASTNode *find_function(const char *name);
 
+/*
+ * Signatures exported by imported modules (std.io, etc.). These are loaded
+ * from prototype declarations in the resolved module files before codegen.
+ */
+#define MAX_IMPORTED_FUNCTIONS 128
+#define MAX_IMPORTED_PARAMS 8
+
+typedef struct {
+    char name[MAX_NAME * 2];       /* qualified name, e.g. "io.println" */
+    char module[MAX_NAME];         /* module name, e.g. "std.io" */
+    char component[MAX_NAME];      /* runtime component, or "" for user modules */
+    Type return_type;
+    Type parameter_types[MAX_IMPORTED_PARAMS];
+    int parameter_count;
+} ImportedFunction;
+
+extern ImportedFunction imported_functions[MAX_IMPORTED_FUNCTIONS];
+extern int imported_function_count;
+
+/* Look up an imported function by its qualified name. Returns NULL if absent. */
+extern ImportedFunction *find_imported_function(const char *name);
+
+/* Resolved signature of a function defined locally or imported. */
+typedef struct {
+    Type return_type;
+    Type parameter_types[MAX_IMPORTED_PARAMS];
+    int parameter_count;
+    int return_is_heap;
+    int return_pointer_depth;
+} FunctionSignature;
+
+/* Fill `out` from an imported module or a local function. Returns 1 if found. */
+extern int find_function_signature(const char *name, FunctionSignature *out);
+
 /* Return true when the token is a comparison operator. */
 extern int is_comparison_op(DriftTokenType op);
 
@@ -759,6 +803,8 @@ int platform_run_inherit(const char *const argv[], int *exit_code,
                          char *error, size_t error_size);
 void platform_free_process(ProcessResult *result);
 int platform_file_exists(const char *path);
+/* Modification time in nanoseconds, or -1 when the file cannot be stat'd. */
+long long platform_file_mtime(const char *path);
 int platform_mkdir_p(const char *path);
 int platform_remove_tree(const char *path);
 int platform_path_join(char *out, size_t out_size,
@@ -836,7 +882,8 @@ int toolchain_assemble(const Toolchain *toolchain,
                        ProcessResult *result,
                        char *error, size_t error_size);
 int toolchain_link(const Toolchain *toolchain,
-                   const char *object_path, const char *executable_path,
+                   const char *const object_paths[], int object_count,
+                   const char *executable_path,
                    ProcessResult *result,
                    char *error, size_t error_size);
 const char *toolchain_target_triple(const Toolchain *toolchain);
@@ -889,7 +936,10 @@ int module_resolve(const char *module_name, char *out_path, size_t out_size);
 /* Return 1 when the module has already been imported (duplicate check). */
 int module_is_imported(const char *name);
 
-/* Initialise the standard library directory from the compiler location. */
-void module_init_stdlib_directory(void);
+/* Initialise the standard library directory from the environment or compiler path. */
+void module_init_stdlib_directory(const char *compiler_path);
+
+/* Parse and register interfaces exported by all resolved imported modules. */
+int module_load_interfaces(void);
 
 #endif /* DRIFT_H */

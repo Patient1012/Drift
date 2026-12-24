@@ -1,148 +1,41 @@
 // Standard library module: std.io
 //
-// Provides input and output operations for Drift.
+// This file is the single source of truth for the native compiler's std.io
+// interface. Prototype declarations are parsed when `import("std.io");` is
+// resolved; their signatures drive call code generation and runtime component
+// selection. Module implementations are not compiled from .drf files.
 //
-// Import with:
-//
-//     import("std.io");
-//
-// Use as:
-//
-//     io.println("Hello, World!");
-//     io.println("%s scored %i points (100%%)", "Noah", 42);
-//     io.print("Loading...");
-//     str line = io.readln();
-//     str word = io.read();
-//
-// ===========================================================================
-// Status
-// ===========================================================================
-//
-// This file specifies the std.io API. It is not a compilable module yet:
-// neither reference implementation loads function definitions from imported
-// files, variadic parameters are not part of the current syntax, and no native
-// I/O runtime is linked. Status labels follow the documentation status guide
-// (drift-docs/docs/status.md) and input-output reference
-// (drift-docs/docs/LanguageReference/input-output.md).
-//
-// Feature              Interpreter                   Native compiler
-// -------              -----------                   ---------------
-// println              Implemented (builtin)         Planned
-// Format specifiers    Implemented (builtin)         Planned
-// print                Planned                       Planned
-// readln               Planned (reserved, unparsed)  Planned
-// read                 Planned                       Planned
-// import("std.io")     Planned                       Resolves path only
-//
-// The interpreter exposes `println` as a builtin without importing a module.
-// The `io.*` namespace documented here is the intended standard-library
-// interface, so a program that works today uses `println(...)` directly; the
-// qualified `io.println(...)` form becomes available when modules land.
-//
-// ===========================================================================
-// Planned interface (signatures are illustrative, not currently parseable)
-// ===========================================================================
-//
-// void println(str format, ...)
-//     Write formatted text to standard output, followed by a newline.
-//
-//     The first argument supplies the format string containing specifiers;
-//     the remaining arguments supply values for those specifiers in order.
-//     `println("Hello, World!")` writes the string and a newline.
-//     `println(42)` writes the default representation of the value and a
-//     newline.
-//
-//     Status: Implemented in the interpreter as a builtin (including format
-//     specifiers); Planned for std.io and the native compiler.
-//
-// void print(str format, ...)
-//     Write formatted text to standard output without a trailing newline.
-//     Accepts the same arguments and format specifiers as `println`.
-//
-//     Status: Planned. The current lexer does not reserve `print`, and the
-//     interpreter does not implement it.
-//
-// str readln()
-//     Read an entire line of input, including whitespace, until Enter is
-//     pressed. Returns the line as a `str`.
-//
-//     Status: Planned. `readln` is reserved by the interpreter's lexer, but
-//     its parser does not implement it.
-//
-// str read()
-//     Read input until whitespace and return that token without the
-//     terminating whitespace.
-//
-//     Status: Planned. `read` is not reserved by the current lexer and is not
-//     implemented.
-//
-// ===========================================================================
-// Format specifiers
-// ===========================================================================
-//
-// When the first argument to `println` or `print` is a format string, each
-// specifier consumes the next argument:
-//
-//     %i, %d   Integer
-//     %f       Float or integer as a decimal
-//     %s       String
-//     %c       Character
-//     %b       Boolean (`true` or `false`)
-//     %v       Any value using its default representation
-//     %%       A literal percent sign (consumes no argument)
-//
-// A specifier must receive an argument of the matching type. Missing
-// arguments, extra arguments, invalid types, unknown specifiers, and a
-// trailing `%` are runtime errors in the interpreter.
-//
-// Format specifiers are output formatting, not string interpolation. Drift
-// has no established interpolation syntax such as `"value: {x}"`.
-//
-// ===========================================================================
-// Examples
-// ===========================================================================
-//
-// Planned std.io usage (requires module and runtime support):
+// Supported today (native compiler, Linux x86-64 runtime):
 //
 //     import("std.io");
 //
 //     void main() {
-//         io.println("Hello, World!");
-//         io.println("%s scored %i points (100%%)", "Noah", 42);
-//         io.print("Loading...");
-//         str name = io.readln();
-//         str word = io.read();
+//         io.println("Hello, world!");
+//         io.print("Enter something: ");
 //     }
 //
-// Interpreter today (builtin `println`, no import):
+// Status (see drift-docs/docs/status.md):
 //
-//     void main() {
-//         println("Hello, World!");
-//         println("%s scored %i points (100%%)", "Noah", 42);
-//     }
+//   Feature                Native compiler          Interpreter
+//   -------                ---------------          -----------
+//   io.print(str)          Implemented (Linux)      Planned
+//   io.println(str)        Implemented (Linux)      Builtin `println` (no import)
+//   Format specifiers      Planned                  Implemented (builtin)
+//   io.readln / io.read    Planned                  Planned
 //
-// ===========================================================================
-// Unspecified details (open questions for implementation)
-// ===========================================================================
+// Strings are borrowed, NUL-terminated values. The runtime never allocates,
+// mutates, or frees its argument. Format specifiers and variadic calls are not
+// part of this milestone: print and println accept exactly one `str`.
 //
-// - Separator, if any, between multiple plain (non-format-string) arguments
-//   to `println` and `print`.
-// - Whether `readln` strips the trailing line terminator.
-// - Default `%v` representation for composite or user-defined values.
-// - Float precision and formatting rules for `%f`.
-// - Character encoding and Unicode handling for `%c`, `%s`, `read`, and
-//   `readln` (see docs/Types/strings.md and docs/Types/other-values.md).
-// - Behaviour on end-of-file or I/O failure, since Drift has no established
-//   exception or recoverable-error syntax
-//   (see docs/LanguageReference/error-handling.md).
-//
-// ===========================================================================
-// Native compiler implementation note
-// ===========================================================================
-//
-// `import("std.io")` currently resolves to `std/io.drf` (via
-// DRIFT_STDLIB_DIR, ./std, or the working directory) and only checks that the
-// file exists; it does not compile or link the module. A qualified call such
-// as `io.println(...)` is emitted as a call to the mangled symbol
-// `io_println`, which no runtime provides yet. Making std.io work natively
-// will require a runtime shim or compiler builtins plus multi-file linkage.
+// Runtime support:
+//   Qualified calls map to exported C symbols by replacing '.' with '_':
+//     io.print    -> io_print
+//     io.println  -> io_println
+//   These live in runtime/io/io.c and use the OS abstraction in
+//   runtime/os/os.h (currently implemented for Linux only). Only components
+//   whose symbols a program actually calls are compiled and linked. A failed
+//   write terminates the process with a diagnostic on stderr and exit code 1,
+//   since Drift has no recoverable I/O error syntax yet.
+
+void io.print(str text);
+void io.println(str text);

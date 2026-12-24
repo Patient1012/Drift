@@ -18,6 +18,7 @@ set(DRIFT_SOURCES
     toolchain/toolchain.c
     toolchain/config.c
     modules/modules.c
+    runtime/runtime_registry.c
 )
 
 if(WIN32)
@@ -26,10 +27,10 @@ else()
     list(APPEND DRIFT_SOURCES toolchain/platform_posix.c)
 endif()
 
+add_executable(drift ${DRIFT_SOURCES})
+
 # Allow relative includes like "../core/drift.h" to resolve.
 target_include_directories(drift PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-
-add_executable(drift ${DRIFT_SOURCES})
 
 if(MSVC)
     target_compile_options(drift PRIVATE /W4)

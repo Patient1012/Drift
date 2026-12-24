@@ -327,10 +327,18 @@ static void analyze_stmt(Analyzer *a, struct ASTNode *node) {
     }
     case NODE_ASSIGN: {
         VarState *v = lookup(a, node->assign.name);
+        int is_compound = node->assign.op != TOK_ASSIGN;
+
         if (v && v->is_const) {
             error_at(node->line, "cannot assign to const variable '%s'",
                      node->assign.name);
         }
+
+        /* A compound assignment reads the variable as well as writing it. */
+        if (is_compound && v) {
+            check_use(a, node, v->name);
+        }
+
         struct ASTNode *expr = node->assign.expression;
         if (v && v->is_heap && v->state == STATE_OWNED) {
             /* overwriting an owning pointer would leak */

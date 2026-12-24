@@ -248,6 +248,7 @@ int is_pointer_like(int pointer_depth, int is_heap) {
 
 const char *type_name(Type type) {
     switch (type) {
+    case TYPE_VOID: return "void";
     case TYPE_I8:   return "i8";
     case TYPE_I32:  return "i32";
     case TYPE_UI8:  return "ui8";
@@ -275,6 +276,14 @@ int is_type_token(DriftTokenType type) {
            type == TOK_UI8 || type == TOK_UI16 || type == TOK_UI32 ||
            type == TOK_I64 || type == TOK_F32 || type == TOK_F64 ||
            type == TOK_CHAR || type == TOK_BOOL || type == TOK_STR;
+}
+
+/*
+ * Return true when the token is a compound assignment operator (+=, -=, *=, /=).
+ */
+int is_compound_assign_op(DriftTokenType type) {
+    return type == TOK_PLUS_ASSIGN || type == TOK_MINUS_ASSIGN ||
+           type == TOK_STAR_ASSIGN || type == TOK_SLASH_ASSIGN;
 }
 
 /*
@@ -492,12 +501,18 @@ struct ASTNode *parse_primary(void) {
                 struct ASTNode *node;
                 next_token();
 
-                node = new_node(NODE_CALL);
                 {
-                char qualified[MAX_NAME * 2];
-                snprintf(qualified, sizeof(qualified), "%s.%s", first, second);
-                strcpy(node->call.name, qualified);
-            }
+                    char qualified[MAX_NAME * 2];
+                    size_t length;
+                    node = new_node(NODE_CALL);
+                    snprintf(qualified, sizeof(qualified),
+                             "%s.%s", first, second);
+                    length = strlen(qualified);
+                    if (length >= sizeof(node->call.name)) {
+                        error("qualified function name too long");
+                    }
+                    memcpy(node->call.name, qualified, length + 1);
+                }
 
                 if (token.type != TOK_RPAREN) {
                     if (node->call.argument_count >= node->call.argument_capacity) {
@@ -893,10 +908,14 @@ struct ASTNode *parse_statement(void) {
                 char name[MAX_NAME];
                 strcpy(name, token.name);
                 next_token();
-                if (token.type == TOK_ASSIGN) {
+                if (token.type == TOK_ASSIGN || is_compound_assign_op(token.type)) {
+                    DriftTokenType assign_op = token.type;
                     next_token();
                     update = new_node(NODE_ASSIGN);
+                    update->assign.op = assign_op;
                     strcpy(update->assign.name, name);
+                    update->assign.has_field = 0;
+                    update->assign.field[0] = '\0';
                     update->assign.expression = parse_expression();
                 } else {
                     restore_lexer(saved);
@@ -1029,11 +1048,13 @@ struct ASTNode *parse_statement(void) {
         strcpy(name, token.name);
         next_token();
 
-        if (token.type == TOK_ASSIGN) {
+        if (token.type == TOK_ASSIGN || is_compound_assign_op(token.type)) {
+            DriftTokenType assign_op = token.type;
             struct ASTNode *node;
             next_token();
 
             node = new_node(NODE_ASSIGN);
+            node->assign.op = assign_op;
             strcpy(node->assign.name, name);
             node->assign.has_field = 0;
             node->assign.field[0] = '\0';
@@ -1042,20 +1063,20 @@ struct ASTNode *parse_statement(void) {
             return node;
         }
 
-        /* Struct field assignment: identifier.field = expr */
+        /* Struct field assignment: identifier.field = expr (or +=, -=, etc.) */
         if (token.type == TOK_DOT) {
             char field[MAX_NAME];
             next_token();
-            if (token.type != TOK_IDENT) {
-                restore_lexer(saved);
-            } else {
+            if (token.type == TOK_IDENT) {
                 strcpy(field, token.name);
                 next_token();
-                if (token.type == TOK_ASSIGN) {
+                if (token.type == TOK_ASSIGN || is_compound_assign_op(token.type)) {
+                    DriftTokenType assign_op = token.type;
                     struct ASTNode *node;
                     next_token();
 
                     node = new_node(NODE_ASSIGN);
+                    node->assign.op = assign_op;
                     strcpy(node->assign.name, name);
                     strcpy(node->assign.field, field);
                     node->assign.has_field = 1;
@@ -1063,7 +1084,6 @@ struct ASTNode *parse_statement(void) {
                     expect(TOK_SEMI);
                     return node;
                 }
-                restore_lexer(saved);
             }
         }
 
@@ -1145,9 +1165,15 @@ struct ASTNode *parse_import_statement(void) {
 }
 
 /*
- * Functions always look like:
+ * Functions look like:
  *
  *     i32 name(i32 parameter, f64 another) { ... }
+ *     void name(i32 parameter) { ... }
+ *
+ * A declaration terminated by ';' instead of a body is a prototype. Imported
+ * modules export their interface through prototypes, which may be qualified:
+ *
+ *     void io.println(str text);
  *
  * The return type and every parameter type are required.
  */
@@ -1178,17 +1204,46 @@ static void grow_parameters(struct ASTNode *node) {
 struct ASTNode *parse_function(void) {
     struct ASTNode *node;
     TypeSpec ret;
+    char name[MAX_NAME];
+    int qualified = 0;
 
     node = new_node(NODE_FUNCTION);
-    ret = parse_type_spec();
-    node->function.return_type = ret.base;
-    node->function.return_pointer_depth = ret.pointer_depth;
-    node->function.return_is_heap = ret.is_heap;
+    if (token.type == TOK_VOID) {
+        /* void is only valid as a function return type. */
+        next_token();
+        node->function.return_type = TYPE_VOID;
+        node->function.return_pointer_depth = 0;
+        node->function.return_is_heap = 0;
+    } else {
+        ret = parse_type_spec();
+        node->function.return_type = ret.base;
+        node->function.return_pointer_depth = ret.pointer_depth;
+        node->function.return_is_heap = ret.is_heap;
+    }
     if (token.type != TOK_IDENT) {
         error("expected a function name");
     }
-    strcpy(node->function.name, token.name);
+    snprintf(name, sizeof(name), "%s", token.name);
     next_token();
+
+    /* Qualified names are allowed for imported function prototypes only. */
+    if (token.type == TOK_DOT) {
+        char second[MAX_NAME];
+        char full_name[MAX_NAME * 2];
+        next_token();
+        if (token.type != TOK_IDENT) {
+            error("expected identifier after '.' in function name");
+        }
+        snprintf(second, sizeof(second), "%s", token.name);
+        next_token();
+        snprintf(full_name, sizeof(full_name), "%s.%s", name, second);
+        if (strlen(full_name) >= sizeof(node->function.name)) {
+            error("qualified function name too long");
+        }
+        strcpy(name, full_name);
+        qualified = 1;
+    }
+    strcpy(node->function.name, name);
 
     expect(TOK_LPAREN);
     node->function.parameter_count = 0;
@@ -1196,6 +1251,9 @@ struct ASTNode *parse_function(void) {
     if (token.type != TOK_RPAREN) {
         for (;;) {
             TypeSpec pspec;
+            if (token.type == TOK_VOID) {
+                error("parameter cannot have type 'void'");
+            }
             if (node->function.parameter_count >= node->function.parameter_capacity) {
                 grow_parameters(node);
             }
@@ -1226,6 +1284,16 @@ struct ASTNode *parse_function(void) {
     }
 
     expect(TOK_RPAREN);
+
+    /* Prototype: no body. Used by imported module interface files. */
+    if (token.type == TOK_SEMI) {
+        next_token();
+        node->function.body = NULL;
+        return node;
+    }
+    if (qualified) {
+        error("qualified function definitions are not supported");
+    }
     expect(TOK_LBRACE);
     node->function.body = parse_block();
     expect(TOK_RBRACE);

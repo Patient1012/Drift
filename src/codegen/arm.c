@@ -240,7 +240,18 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
 
     case NODE_STRING: {
         int index = node->string.index;
-        emit("    adr     x0, %s", string_label(index));
+        const char *label = string_label(index);
+        if (target_is_macos) {
+            /*
+             * Mach-O uses page-relative relocations for AArch64 symbol
+             * addresses; `adr x0, label` has no valid Mach-O fixup kind.
+             */
+            emit("    adrp    x0, %s@PAGE", label);
+            emit("    add     x0, x0, %s@PAGEOFF", label);
+        }
+        else {
+            emit("    adr     x0, %s", label);
+        }
         break;
     }
 
@@ -501,13 +512,15 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
          * and doubles (d0-d7). Save results on the stack in reverse order,
          * then load them back in argument order.
          */
-        struct ASTNode *function = find_function(node->call.name);
-        Type return_type =
-            function ? function->function.return_type : TYPE_I32;
+        FunctionSignature signature;
+        Type return_type = find_function_signature(node->call.name, &signature)
+                               ? signature.return_type : TYPE_I32;
         int integer_index = 0;
         int float_index = 0;
         int i;
 
+        /* Spill and restore full 64-bit integer/pointer registers so str
+         * literals (64-bit addresses) survive a call on AAPCS64. */
         for (i = node->call.argument_count - 1; i >= 0; i--) {
             Type argument_type = call_argument_type(node, i);
             generate_arm_expression(node->call.arguments[i], argument_type);
@@ -516,7 +529,7 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
             } else if (argument_type == TYPE_F64) {
                 emit("    str     d0, [sp, #-16]!");
             } else {
-                emit("    str     w0, [sp, #-16]!");
+                emit("    str     x0, [sp, #-16]!");
             }
         }
 
@@ -536,7 +549,7 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
                 }
             } else {
                 if (integer_index < 8) {
-                    emit("    ldr     w%d, [sp], #16", integer_index++);
+                    emit("    ldr     x%d, [sp], #16", integer_index++);
                 } else {
                     emit("    add     sp, sp, #16");
                 }
@@ -544,7 +557,7 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
         }
 
         {
-            char mangled[MAX_NAME];
+            char mangled[MAX_NAME * 2];
             mangle_symbol(node->call.name, mangled, sizeof(mangled));
             emit("    bl      %s", platform_symbol(mangled));
         }
@@ -640,16 +653,15 @@ static void generate_arm_statement(struct ASTNode *node) {
 
     case NODE_ASSIGN: {
         if (node->assign.has_field) {
-            /* struct.field = expr */
+            /* struct.field = expr (or +=, -=, *=, /=) */
             struct Local *local = NULL;
             int field_i;
             int field_offset = 0;
             Type field_type = TYPE_I32;
             int addr_offset;
+            int is_compound = node->assign.op != TOK_ASSIGN;
 
-            generate_arm_expression(node->assign.expression, TYPE_I32);
-            emit("    str     w0, [sp, #-16]!");
-
+            /* Look up the struct variable by name. */
             local = find_local(node->assign.name);
             if (!local) {
                 error_at(node->line, "undefined variable '%s'",
@@ -677,30 +689,135 @@ static void generate_arm_statement(struct ASTNode *node) {
             }
 
             addr_offset = local->offset - field_offset;
-            emit("    ldr     w0, [sp], #16");
 
-            switch (field_type) {
-            case TYPE_F64:
-                emit("    str     d0, [x29, #-%d]", addr_offset);
-                break;
-            case TYPE_F32:
-                emit("    str     s0, [x29, #-%d]", addr_offset);
-                break;
-            case TYPE_I8:
-            case TYPE_CHAR:
-            case TYPE_UI8:
-                emit("    strb    w0, [x29, #-%d]", addr_offset);
-                break;
-            case TYPE_I16:
-            case TYPE_UI16:
-                emit("    strh    w0, [x29, #-%d]", addr_offset);
-                break;
-            case TYPE_STR:
-                emit("    str     x0, [x29, #-%d]", addr_offset);
-                break;
-            default:
-                emit("    str     w0, [x29, #-%d]", addr_offset);
-                break;
+            if (is_compound) {
+                /* Load current field value */
+                switch (field_type) {
+                case TYPE_F64:
+                    emit("    ldr     d0, [x29, #-%d]", addr_offset);
+                    break;
+                case TYPE_F32:
+                    emit("    ldr     s0, [x29, #-%d]", addr_offset);
+                    break;
+                case TYPE_I16:
+                    emit("    ldrsh   w0, [x29, #-%d]", addr_offset);
+                    break;
+                case TYPE_UI16:
+                    emit("    ldrh    w0, [x29, #-%d]", addr_offset);
+                    break;
+                case TYPE_I8:
+                case TYPE_CHAR:
+                    emit("    ldrsb   w0, [x29, #-%d]", addr_offset);
+                    break;
+                case TYPE_UI8:
+                    emit("    ldrb    w0, [x29, #-%d]", addr_offset);
+                    break;
+                default:
+                    emit("    ldr     w0, [x29, #-%d]", addr_offset);
+                    break;
+                }
+
+                /* Save current value on stack */
+                if (field_type == TYPE_F32) {
+                    emit("    str     s0, [sp, #-16]!");
+                } else if (field_type == TYPE_F64) {
+                    emit("    str     d0, [sp, #-16]!");
+                } else {
+                    emit("    str     w0, [sp, #-16]!");
+                }
+
+                generate_arm_expression(node->assign.expression, field_type);
+
+                /* Move right result to register 1, restore saved value to register 0 */
+                if (field_type == TYPE_F32) {
+                    emit("    fmov    s1, s0");
+                    emit("    ldr     s0, [sp], #16");
+                } else if (field_type == TYPE_F64) {
+                    emit("    fmov    d1, d0");
+                    emit("    ldr     d0, [sp], #16");
+                } else {
+                    emit("    mov     w1, w0");
+                    emit("    ldr     w0, [sp], #16");
+                }
+
+                /* Perform the operation */
+                switch (node->assign.op) {
+                case TOK_PLUS_ASSIGN:
+                    if (field_type == TYPE_F32) emit("    fadd    s0, s0, s1");
+                    else if (field_type == TYPE_F64) emit("    fadd    d0, d0, d1");
+                    else emit("    add     w0, w0, w1");
+                    break;
+                case TOK_MINUS_ASSIGN:
+                    if (field_type == TYPE_F32) emit("    fsub    s0, s0, s1");
+                    else if (field_type == TYPE_F64) emit("    fsub    d0, d0, d1");
+                    else emit("    sub     w0, w0, w1");
+                    break;
+                case TOK_STAR_ASSIGN:
+                    if (field_type == TYPE_F32) emit("    fmul    s0, s0, s1");
+                    else if (field_type == TYPE_F64) emit("    fmul    d0, d0, d1");
+                    else emit("    mul     w0, w0, w1");
+                    break;
+                case TOK_SLASH_ASSIGN:
+                    if (field_type == TYPE_F32) emit("    fdiv    s0, s0, s1");
+                    else if (field_type == TYPE_F64) emit("    fdiv    d0, d0, d1");
+                    else emit("    sdiv    w0, w0, w1");
+                    break;
+                default:
+                    error("unknown compound assignment operator");
+                }
+
+                /* Store result back to the field */
+                switch (field_type) {
+                case TYPE_F64:
+                    emit("    str     d0, [x29, #-%d]", addr_offset);
+                    break;
+                case TYPE_F32:
+                    emit("    str     s0, [x29, #-%d]", addr_offset);
+                    break;
+                case TYPE_I8:
+                case TYPE_CHAR:
+                case TYPE_UI8:
+                    emit("    strb    w0, [x29, #-%d]", addr_offset);
+                    break;
+                case TYPE_I16:
+                case TYPE_UI16:
+                    emit("    strh    w0, [x29, #-%d]", addr_offset);
+                    break;
+                default:
+                    emit("    str     w0, [x29, #-%d]", addr_offset);
+                    break;
+                }
+            } else {
+                /* Simple assignment */
+                generate_arm_expression(node->assign.expression, TYPE_I32);
+                emit("    str     w0, [sp, #-16]!");
+
+                addr_offset = local->offset - field_offset;
+                emit("    ldr     w0, [sp], #16");
+
+                switch (field_type) {
+                case TYPE_F64:
+                    emit("    str     d0, [x29, #-%d]", addr_offset);
+                    break;
+                case TYPE_F32:
+                    emit("    str     s0, [x29, #-%d]", addr_offset);
+                    break;
+                case TYPE_I8:
+                case TYPE_CHAR:
+                case TYPE_UI8:
+                    emit("    strb    w0, [x29, #-%d]", addr_offset);
+                    break;
+                case TYPE_I16:
+                case TYPE_UI16:
+                    emit("    strh    w0, [x29, #-%d]", addr_offset);
+                    break;
+                case TYPE_STR:
+                    emit("    str     x0, [x29, #-%d]", addr_offset);
+                    break;
+                default:
+                    emit("    str     w0, [x29, #-%d]", addr_offset);
+                    break;
+                }
             }
         } else {
             struct Local *local = find_local(node->assign.name);
@@ -708,8 +825,68 @@ static void generate_arm_statement(struct ASTNode *node) {
                 error_at(node->line, "undefined variable '%s'",
                          node->assign.name);
             }
-            generate_arm_expression(node->assign.expression, local->type);
-            emit_arm_store_local(local);
+            if (node->assign.op != TOK_ASSIGN) {
+                /* Compound assignment: var op= expr */
+                Type operand_type = local->type;
+
+                /* Load current value of the variable */
+                emit_arm_load_local(local, operand_type);
+
+                /* Save current value on stack */
+                if (operand_type == TYPE_F32) {
+                    emit("    str     s0, [sp, #-16]!");
+                } else if (operand_type == TYPE_F64) {
+                    emit("    str     d0, [sp, #-16]!");
+                } else {
+                    emit("    str     w0, [sp, #-16]!");
+                }
+
+                /* Evaluate the right-hand side */
+                generate_arm_expression(node->assign.expression, operand_type);
+
+                /* Move right result to register 1, restore saved value to register 0 */
+                if (operand_type == TYPE_F32) {
+                    emit("    fmov    s1, s0");
+                    emit("    ldr     s0, [sp], #16");
+                } else if (operand_type == TYPE_F64) {
+                    emit("    fmov    d1, d0");
+                    emit("    ldr     d0, [sp], #16");
+                } else {
+                    emit("    mov     w1, w0");
+                    emit("    ldr     w0, [sp], #16");
+                }
+
+                /* Perform the operation */
+                switch (node->assign.op) {
+                case TOK_PLUS_ASSIGN:
+                    if (operand_type == TYPE_F32) emit("    fadd    s0, s0, s1");
+                    else if (operand_type == TYPE_F64) emit("    fadd    d0, d0, d1");
+                    else emit("    add     w0, w0, w1");
+                    break;
+                case TOK_MINUS_ASSIGN:
+                    if (operand_type == TYPE_F32) emit("    fsub    s0, s0, s1");
+                    else if (operand_type == TYPE_F64) emit("    fsub    d0, d0, d1");
+                    else emit("    sub     w0, w0, w1");
+                    break;
+                case TOK_STAR_ASSIGN:
+                    if (operand_type == TYPE_F32) emit("    fmul    s0, s0, s1");
+                    else if (operand_type == TYPE_F64) emit("    fmul    d0, d0, d1");
+                    else emit("    mul     w0, w0, w1");
+                    break;
+                case TOK_SLASH_ASSIGN:
+                    if (operand_type == TYPE_F32) emit("    fdiv    s0, s0, s1");
+                    else if (operand_type == TYPE_F64) emit("    fdiv    d0, d0, d1");
+                    else emit("    sdiv    w0, w0, w1");
+                    break;
+                default:
+                    error("unknown compound assignment operator");
+                }
+
+                emit_arm_store_local(local);
+            } else {
+                generate_arm_expression(node->assign.expression, local->type);
+                emit_arm_store_local(local);
+            }
         }
         break;
     }
@@ -935,10 +1112,11 @@ void generate_arm_program(struct ASTNode *program) {
     emit("    .text");
 
     for (i = 0; i < program->program.function_count; i++) {
-        if (program->program.functions[i]->type == NODE_STRUCT_DECL) {
+        struct ASTNode *function = program->program.functions[i];
+        if (function->type == NODE_STRUCT_DECL || !function->function.body) {
             continue;
         }
-        generate_arm_function(program->program.functions[i]);
+        generate_arm_function(function);
     }
 
     if (float_literal_count > 0 || string_literal_count > 0) {

@@ -312,6 +312,8 @@ void next_token(void) {
             token.type = TOK_DEFER;
         } else if (strcmp(token.name, "return") == 0) {
             token.type = TOK_RETURN;
+        } else if (strcmp(token.name, "void") == 0) {
+            token.type = TOK_VOID;
         } else if (strcmp(token.name, "import") == 0) {
             /* import keyword - added for module imports */
             token.type = TOK_IMPORT;
@@ -343,6 +345,39 @@ void next_token(void) {
         source[source_position + 1] == '=') {
         token.type = TOK_NEQ;
         set_token_name("!=");
+        source_position += 2;
+        return;
+    }
+
+    /* Compound assignment operators: +=, -=, *=, /= */
+    if (source[source_position] == '+' &&
+        source[source_position + 1] == '=') {
+        token.type = TOK_PLUS_ASSIGN;
+        set_token_name("+=");
+        source_position += 2;
+        return;
+    }
+
+    if (source[source_position] == '-' &&
+        source[source_position + 1] == '=') {
+        token.type = TOK_MINUS_ASSIGN;
+        set_token_name("-=");
+        source_position += 2;
+        return;
+    }
+
+    if (source[source_position] == '*' &&
+        source[source_position + 1] == '=') {
+        token.type = TOK_STAR_ASSIGN;
+        set_token_name("*=");
+        source_position += 2;
+        return;
+    }
+
+    if (source[source_position] == '/' &&
+        source[source_position + 1] == '=') {
+        token.type = TOK_SLASH_ASSIGN;
+        set_token_name("/=");
         source_position += 2;
         return;
     }
@@ -405,6 +440,7 @@ const char *token_type_name(DriftTokenType type) {
     case TOK_CONTINUE: return "continue";
     case TOK_DEFER:  return "defer";
     case TOK_RETURN: return "return";
+    case TOK_VOID:   return "void";
     case TOK_IMPORT: return "import";
     case TOK_STRING: return "string literal";
     case TOK_DOT:    return ".";
@@ -413,10 +449,14 @@ const char *token_type_name(DriftTokenType type) {
     case TOK_FNUM:   return "floating-point number";
     case TOK_FNUM32: return "32-bit floating-point number";
     case TOK_CHARLIT: return "character literal";
-    case TOK_PLUS:   return "+";
-    case TOK_MINUS:  return "-";
-    case TOK_STAR:   return "*";
-    case TOK_SLASH:  return "/";
+    case TOK_PLUS:         return "+";
+    case TOK_MINUS:        return "-";
+    case TOK_STAR:         return "*";
+    case TOK_SLASH:        return "/";
+    case TOK_PLUS_ASSIGN:  return "+=";
+    case TOK_MINUS_ASSIGN: return "-=";
+    case TOK_STAR_ASSIGN:  return "*=";
+    case TOK_SLASH_ASSIGN: return "/=";
     case TOK_LT:     return "<";
     case TOK_GT:     return ">";
     case TOK_EQ:     return "==";

@@ -474,12 +474,14 @@ int toolchain_assemble(const Toolchain *toolchain,
 }
 
 int toolchain_link(const Toolchain *toolchain,
-                   const char *object_path, const char *executable_path,
+                   const char *const object_paths[], int object_count,
+                   const char *executable_path,
                    ProcessResult *result,
                    char *error, size_t error_size) {
-    const char *arguments[12];
+    const char *arguments[MAX_RUNTIME_OBJECTS + 10];
     char target_flag[128];
     int count = 0;
+    int i;
 
     if (result) {
         result->data = NULL;
@@ -505,7 +507,9 @@ int toolchain_link(const Toolchain *toolchain,
     if (toolchain->debug) {
         arguments[count++] = "-g";
     }
-    arguments[count++] = object_path;
+    for (i = 0; i < object_count; i++) {
+        arguments[count++] = object_paths[i];
+    }
     arguments[count++] = "-o";
     arguments[count++] = executable_path;
 
