@@ -59,24 +59,15 @@ hierarchies to navigate, no hidden control flow. What you write is what runs:
 ```drift
 i32 main() {
     i32 total = 0;
-    for (i32 i = 0; i < 100; i = i + 1) {
+    for (i32 i = 0; i < 100; i += 1) {
         if (i % 2 == 0) {
-            total = total + i;
+            total += i;
             continue;
         }
         if (total > 1000) break;
     }
     return total;
 }
-```
-
-Braces are optional for single-statement bodies, and `elif` chains work
-naturally:
-
-```drift
-if (score < 50) return "fail";
-elif (score < 80) return "pass";
-else return "distinction";
 ```
 
 ### Explicit ownership, no surprises
