@@ -804,7 +804,7 @@ int platform_run_inherit(const char *const argv[], int *exit_code,
 void platform_free_process(ProcessResult *result);
 int platform_file_exists(const char *path);
 /* Modification time in nanoseconds, or -1 when the file cannot be stat'd. */
-long long platform_file_mtime(const char *path);
+int64_t platform_file_mtime(const char *path);
 int platform_mkdir_p(const char *path);
 int platform_remove_tree(const char *path);
 int platform_path_join(char *out, size_t out_size,

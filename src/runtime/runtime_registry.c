@@ -317,7 +317,7 @@ static void runtime_object_path(const Toolchain *toolchain,
 
 static int object_is_stale(const char *object_path,
                            const char *const dependencies[], int count) {
-    long long object_mtime = platform_file_mtime(object_path);
+    int64_t object_mtime = platform_file_mtime(object_path);
     int i;
 
     if (object_mtime < 0) {

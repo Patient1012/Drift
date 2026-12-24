@@ -89,12 +89,12 @@ int platform_file_exists(const char *path) {
     return attributes != INVALID_FILE_ATTRIBUTES;
 }
 
-long long platform_file_mtime(const char *path) {
+int64_t platform_file_mtime(const char *path) {
     struct _stat status;
     if (!path || _stat(path, &status) != 0) {
         return -1;
     }
-    return (long long)status.st_mtime * 1000000000LL;
+    return (int64_t)status.st_mtime * INT64_C(1000000000);
 }
 
 int platform_is_executable(const char *path) {

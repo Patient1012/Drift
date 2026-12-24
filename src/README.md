@@ -42,7 +42,7 @@ toolchain/
 Stdlib interfaces live in `std/*.drf` as prototypes (for example,
 `void io.println(str text);`). The compiler parses them to know the mangled
 symbol (`io_println`) and signature, and selects runtime components only for
-symbols the program actually calls. See `docs/runtime.md` for the runtime
+symbols the program actually calls. See `../docs/Compiler/runtime.md` in the Drift-Docs repository for the runtime
 architecture, caching, and supported targets.
 
 ## Requirements
@@ -281,7 +281,7 @@ available. Drift does not bundle or download a cross toolchain.
 Runtime components are currently implemented for Linux only. Calling
 `std.io` on a macOS or Windows target is rejected during `drift build` with a
 diagnostic naming the unsupported target OS, rather than emitting an
-executable with unresolved symbols. See `docs/runtime.md`.
+executable with unresolved symbols. See `../docs/Compiler/runtime.md` in the Drift-Docs repository.
 
 Windows support is native only: the compiler emits COFF and links with the
 Windows C runtime through `clang`/`gcc`/`cc`. The x86-64 backend uses its own

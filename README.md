@@ -62,8 +62,8 @@ Drift compiles straight to native machine code — x86-64 or ARM64 assembly,
 assembled and linked with your system tools. No garbage collector, no virtual
 machine. Programs that do not call stdlib functions link without any Drift
 runtime objects. When a program calls `std.io`, only the required C runtime
-component is compiled and linked in; see [docs/runtime.md](docs/runtime.md)
-for the current targets and ABI.
+component is compiled and linked in; see the runtime page in the Drift-Docs
+repository for the current targets and ABI.
 
 ### Syntax you can read at a glance
 C-inspired, deliberately small. There's no borrow checker to fight, no class
