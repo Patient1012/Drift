@@ -34,19 +34,13 @@
  * ERRORS AND MEMORY (definitions)
  * ================================================================ */
 
-/*
- * Report a fatal error at a specific source line.
- */
-void error_at(int line, const char *format, ...) {
-    va_list args;
+static void verror_at(int line, const char *format, va_list args) {
     if (source_path) {
         fprintf(stderr, "%s:%d: error: ", source_path, line);
     } else {
         fprintf(stderr, "drift:%d: error: ", line);
     }
-    va_start(args, format);
     vfprintf(stderr, format, args);
-    va_end(args);
     fprintf(stderr, "\n");
     if (fatal_cleanup) {
         fatal_cleanup();
@@ -55,10 +49,23 @@ void error_at(int line, const char *format, ...) {
 }
 
 /*
+ * Report a fatal error at a specific source line.
+ */
+void error_at(int line, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    verror_at(line, format, args);
+    va_end(args);
+}
+
+/*
  * Report a fatal error at the current line.
  */
 void error(const char *format, ...) {
-    error_at(current_line, format, NULL);
+    va_list args;
+    va_start(args, format);
+    verror_at(current_line, format, args);
+    va_end(args);
 }
 
 /*
@@ -677,37 +684,36 @@ struct ASTNode *parse_expression(void) {
     return left;
 }
 
-/*
- * Parse statements until the matching '}'. The caller has already consumed
- * the opening '{' and will consume the closing '}'.
- */
-static void grow_block_statements(struct ASTNode *block) {
-    int new_cap = block->block.capacity * 2;
-    struct ASTNode **grown = (struct ASTNode **)realloc(
-        block->block.statements,
-        (size_t)new_cap * sizeof(struct ASTNode *));
+static void *grow_to(void *ptr, int new_cap, size_t elem_size) {
+    void *grown = realloc(ptr, (size_t)new_cap * elem_size);
     if (!grown) {
         error("out of memory");
     }
-    block->block.statements = grown;
-    block->block.capacity = new_cap;
+    return grown;
+}
+
+static void *grow_array(void *ptr, int *cap, size_t elem_size) {
+    int new_cap = *cap * 2;
+    void *grown = grow_to(ptr, new_cap, elem_size);
+    *cap = new_cap;
+    return grown;
+}
+
+static void grow_block_statements(struct ASTNode *block) {
+    block->block.statements = (struct ASTNode **)grow_array(
+        block->block.statements, &block->block.capacity, sizeof(struct ASTNode *));
 }
 
 static void grow_call_arguments(struct ASTNode *node) {
-    int new_cap = node->call.argument_capacity * 2;
-    struct ASTNode **grown = (struct ASTNode **)realloc(
-        node->call.arguments,
-        (size_t)new_cap * sizeof(struct ASTNode *));
-    if (!grown) {
-        error("out of memory");
-    }
-    node->call.arguments = grown;
-    node->call.argument_capacity = new_cap;
+    node->call.arguments = (struct ASTNode **)grow_array(
+        node->call.arguments, &node->call.argument_capacity, sizeof(struct ASTNode *));
 }
 
+/*
+ * Parse statements until the matching '}'. The caller consumes the braces.
+ */
 struct ASTNode *parse_block(void) {
     struct ASTNode *block = new_node(NODE_BLOCK);
-    block->block.count = 0;
 
     while (token.type != TOK_RBRACE && token.type != TOK_EOF) {
         if (block->block.count >= block->block.capacity) {
@@ -719,31 +725,29 @@ struct ASTNode *parse_block(void) {
     return block;
 }
 
+static struct ASTNode *parse_braced_block(void) {
+    struct ASTNode *block;
+    expect(TOK_LBRACE);
+    block = parse_block();
+    expect(TOK_RBRACE);
+    return block;
+}
+
 /*
  * Parse a statement body: either a brace-delimited block or a single
  * statement wrapped in a NODE_BLOCK. This lets `if (c) return x;`,
  * `while (c) x = x + 1;`, `for (...) return x;` etc. work without braces.
- * The caller is responsible for consuming the closing brace when a block
- * is used; the single-statement path consumes its own semicolon via
- * parse_statement().
  */
 static struct ASTNode *parse_statement_or_block(void) {
-    struct ASTNode *block;
-
     if (token.type == TOK_LBRACE) {
-        expect(TOK_LBRACE);
-        block = parse_block();
-        expect(TOK_RBRACE);
-        return block;
+        return parse_braced_block();
     }
 
-    block = new_node(NODE_BLOCK);
-    block->block.statements = (struct ASTNode **)allocate(
-        INITIAL_STATEMENT_CAPACITY * sizeof(struct ASTNode *));
-    block->block.count = 1;
-    block->block.capacity = INITIAL_STATEMENT_CAPACITY;
-    block->block.statements[0] = parse_statement();
-    return block;
+    {
+        struct ASTNode *block = new_node(NODE_BLOCK);
+        block->block.statements[block->block.count++] = parse_statement();
+        return block;
+    }
 }
 
 /*
@@ -1163,25 +1167,10 @@ struct ASTNode *parse_import_statement(void) {
  */
 static void grow_parameters(struct ASTNode *node) {
     int new_cap = node->function.parameter_capacity * 2;
-    char **grown_names = (char **)realloc(
-        node->function.parameters,
-        (size_t)new_cap * sizeof(char *));
-    Type *grown_types = (Type *)realloc(
-        node->function.parameter_types,
-        (size_t)new_cap * sizeof(Type));
-    int *grown_depths = (int *)realloc(
-        node->function.parameter_pointer_depths,
-        (size_t)new_cap * sizeof(int));
-    int *grown_heap = (int *)realloc(
-        node->function.parameter_is_heap,
-        (size_t)new_cap * sizeof(int));
-    if (!grown_names || !grown_types || !grown_depths || !grown_heap) {
-        error("out of memory");
-    }
-    node->function.parameters = grown_names;
-    node->function.parameter_types = grown_types;
-    node->function.parameter_pointer_depths = grown_depths;
-    node->function.parameter_is_heap = grown_heap;
+    node->function.parameters = (char **)grow_to(node->function.parameters, new_cap, sizeof(char *));
+    node->function.parameter_types = (Type *)grow_to(node->function.parameter_types, new_cap, sizeof(Type));
+    node->function.parameter_pointer_depths = (int *)grow_to(node->function.parameter_pointer_depths, new_cap, sizeof(int));
+    node->function.parameter_is_heap = (int *)grow_to(node->function.parameter_is_heap, new_cap, sizeof(int));
     node->function.parameter_capacity = new_cap;
 }
 
@@ -1278,9 +1267,7 @@ struct ASTNode *parse_function(void) {
     if (qualified) {
         error("qualified function definitions are not supported");
     }
-    expect(TOK_LBRACE);
-    node->function.body = parse_block();
-    expect(TOK_RBRACE);
+    node->function.body = parse_braced_block();
     return node;
 }
 
@@ -1392,27 +1379,15 @@ struct ASTNode *parse_struct_decl(void) {
  * Import statements may appear anywhere at the top level.
  */
 static void grow_program_functions(struct ASTNode *program) {
-    int new_cap = program->program.function_capacity * 2;
-    struct ASTNode **grown = (struct ASTNode **)realloc(
-        program->program.functions,
-        (size_t)new_cap * sizeof(struct ASTNode *));
-    if (!grown) {
-        error("out of memory");
-    }
-    program->program.functions = grown;
-    program->program.function_capacity = new_cap;
+    program->program.functions = (struct ASTNode **)grow_array(
+        program->program.functions, &program->program.function_capacity,
+        sizeof(struct ASTNode *));
 }
 
 static void grow_program_imports(struct ASTNode *program) {
-    int new_cap = program->program.import_capacity * 2;
-    struct ASTNode **grown = (struct ASTNode **)realloc(
-        program->program.imports,
-        (size_t)new_cap * sizeof(struct ASTNode *));
-    if (!grown) {
-        error("out of memory");
-    }
-    program->program.imports = grown;
-    program->program.import_capacity = new_cap;
+    program->program.imports = (struct ASTNode **)grow_array(
+        program->program.imports, &program->program.import_capacity,
+        sizeof(struct ASTNode *));
 }
 
 struct ASTNode *parse_program(void) {

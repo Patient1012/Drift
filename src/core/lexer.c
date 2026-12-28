@@ -23,19 +23,36 @@ int source_position;           /* lexer's current character index */
 int current_line = 1;          /* current source line (for error messages) */
 Token token;                   /* the token the parser is looking at now */
 
-/*
- * Replace token.name with a dynamically allocated copy of s.
- * Frees any previously stored name first.
- */
-static void set_token_name(const char *s) {
-    size_t len = strlen(s) + 1;
-    char *new_name = (char *)malloc(len);
-    if (!new_name) {
+static char *dup_slice(const char *s, size_t n) {
+    char *p = (char *)malloc(n + 1);
+    if (!p) {
         error("out of memory");
     }
-    memcpy(new_name, s, len);
+    memcpy(p, s, n);
+    p[n] = '\0';
+    return p;
+}
+
+static char *dup_cstr(const char *s) {
+    return dup_slice(s, strlen(s));
+}
+
+/* Replace token.name with a copy of [s, s+n). */
+static void set_token_name_n(const char *s, size_t n) {
+    char *new_name = dup_slice(s, n);
     free(token.name);
     token.name = new_name;
+}
+
+/* Replace token.name with a dynamically allocated copy of s. */
+static void set_token_name(const char *s) {
+    set_token_name_n(s, strlen(s));
+}
+
+/* Take ownership of an already-allocated NUL-terminated string. */
+static void set_token_name_owned(char *s) {
+    free(token.name);
+    token.name = s;
 }
 
 /* ================================================================
@@ -65,6 +82,14 @@ void skip_whitespace(void) {
     }
 }
 
+static int is_ident_start(char c) {
+    return isalpha((unsigned char)c) || c == '_';
+}
+
+static int is_ident_char(char c) {
+    return isalnum((unsigned char)c) || c == '_';
+}
+
 /*
  * Read the next token from the source and store it in the global `token`.
  * This is the only function that advances through the source text.
@@ -83,12 +108,11 @@ void next_token(void) {
      * Numeric literal. A '.' or an exponent makes it a floating-point
      * literal; otherwise it is built digit by digit as an integer.
      */
-    if (isdigit((int8_t)source[source_position]) ||
+    if (isdigit((unsigned char)source[source_position]) ||
         (source[source_position] == '.' &&
-         isdigit((int8_t)source[source_position + 1]))) {
+         isdigit((unsigned char)source[source_position + 1]))) {
         int end = source_position;
-
-        while (isdigit((int8_t)source[end])) {
+        while (isdigit((unsigned char)source[end])) {
             end++;
         }
 
@@ -99,41 +123,30 @@ void next_token(void) {
 
             /* An f/F suffix makes the literal binary32 instead of binary64. */
             if (*after == 'f' || *after == 'F') {
-                /*
-                 * Reparse with strtof so the decimal value is rounded to
-                 * binary32 once rather than to binary64 and then again to
-                 * binary32.
-                 */
                 float fvalue = strtof(source + source_position, &after);
                 token.type = TOK_FNUM32;
                 token.double_value = (double)fvalue;
                 source_position = (int)(after - source);
-                if (source[source_position] == 'f' ||
-                    source[source_position] == 'F') {
+                if (source[source_position] == 'f' || source[source_position] == 'F') {
                     source_position++;
-                }
-                {
-                    char tmp[MAX_NAME];
-                    snprintf(tmp, sizeof(tmp), "%gf", token.double_value);
-                    set_token_name(tmp);
                 }
             } else {
                 token.type = TOK_FNUM;
                 token.double_value = value;
                 source_position = (int)(after - source);
-                {
-                    char tmp[MAX_NAME];
-                    snprintf(tmp, sizeof(tmp), "%g", token.double_value);
-                    set_token_name(tmp);
-                }
+            }
+            {
+                char tmp[MAX_NAME];
+                snprintf(tmp, sizeof(tmp), token.type == TOK_FNUM32 ? "%gf" : "%g",
+                         token.double_value);
+                set_token_name(tmp);
             }
             return;
         }
 
         token.type = TOK_NUM;
         token.value = 0;
-        while (isdigit((int8_t)source[source_position])) {
-            /* '7' - '0' is the integer 7. */
+        while (isdigit((unsigned char)source[source_position])) {
             token.value = token.value * 10 + (source[source_position] - '0');
             source_position++;
         }
@@ -148,7 +161,6 @@ void next_token(void) {
     /* C-style character literal, including a few simple escapes. */
     if (source[source_position] == '\'') {
         int value;
-
         source_position++;
         if (source[source_position] == '\\') {
             source_position++;
@@ -183,8 +195,7 @@ void next_token(void) {
         return;
     }
 
-    /* String literal: "..." with basic escape sequences.
-     * The buffer grows dynamically so strings have no fixed maximum length. */
+    /* String literal: "..." with basic escape sequences. */
     if (source[source_position] == '"') {
         size_t cap = 32;
         size_t length = 0;
@@ -217,14 +228,14 @@ void next_token(void) {
                 ch = source[source_position++];
             }
             if (length + 1 >= cap) {
-                cap *= 2;
-                char *grown = (char *)realloc(buffer, cap);
+                char *grown = (char *)realloc(buffer, cap * 2);
                 if (!grown) {
                     free(buffer);
                     error("out of memory");
                     return;
                 }
                 buffer = grown;
+                cap *= 2;
             }
             buffer[length++] = ch;
         }
@@ -235,162 +246,80 @@ void next_token(void) {
         }
         source_position++; /* skip closing quote */
         buffer[length] = '\0';
-        set_token_name(buffer);
-        free(buffer);
         token.type = TOK_STRING;
+        set_token_name_owned(buffer); /* transfer ownership, no extra copy */
         return;
     }
 
-    /*
-     * Identifier or keyword. Read the whole word first, then decide whether
-     * it is a reserved word or an ordinary name.
-     */
-    if (isalpha((int8_t)source[source_position]) ||
-        source[source_position] == '_') {
+    /* Identifier or keyword. */
+    if (is_ident_start(source[source_position])) {
         int start = source_position;
-        int length;
-
-        while (isalnum((int8_t)source[source_position]) ||
-               source[source_position] == '_') {
+        while (is_ident_char(source[source_position])) {
             source_position++;
         }
+        set_token_name_n(source + start, (size_t)(source_position - start));
 
-        length = source_position - start;
         {
-            char *new_name = (char *)malloc((size_t)length + 1);
-            if (!new_name) {
-                error("out of memory");
-            }
-            memcpy(new_name, source + start, length);
-            new_name[length] = '\0';
-            free(token.name);
-            token.name = new_name;
-        }
-
-        if (strcmp(token.name, "i8") == 0) {
-            token.type = TOK_I8;
-        } else if (strcmp(token.name, "i16") == 0) {
-            token.type = TOK_I16;
-        } else if (strcmp(token.name, "i32") == 0) {
-            token.type = TOK_I32;
-        } else if (strcmp(token.name, "ui8") == 0) {
-            token.type = TOK_UI8;
-        } else if (strcmp(token.name, "ui16") == 0) {
-            token.type = TOK_UI16;
-        } else if (strcmp(token.name, "ui32") == 0) {
-            token.type = TOK_UI32;
-        } else if (strcmp(token.name, "i64") == 0) {
-            token.type = TOK_I64;
-        } else if (strcmp(token.name, "f32") == 0) {
-            token.type = TOK_F32;
-        } else if (strcmp(token.name, "f64") == 0) {
-            token.type = TOK_F64;
-        } else if (strcmp(token.name, "str") == 0) {
-            token.type = TOK_STR;
-        } else if (strcmp(token.name, "char") == 0) {
-            token.type = TOK_CHAR;
-        } else if (strcmp(token.name, "const") == 0) {
-            token.type = TOK_CONST;
-        } else if (strcmp(token.name, "struct") == 0) {
-            token.type = TOK_STRUCT;
-        } else if (strcmp(token.name, "if") == 0) {
-            token.type = TOK_IF;
-        } else if (strcmp(token.name, "else") == 0) {
-            token.type = TOK_ELSE;
-        } else if (strcmp(token.name, "while") == 0) {
-            /* while keyword - added for while loops */
-            token.type = TOK_WHILE;
-        } else if (strcmp(token.name, "for") == 0) {
-            /* for keyword - added for for loops */
-            token.type = TOK_FOR;
-        } else if (strcmp(token.name, "break") == 0) {
-            token.type = TOK_BREAK;
-        } else if (strcmp(token.name, "continue") == 0) {
-            token.type = TOK_CONTINUE;
-        } else if (strcmp(token.name, "defer") == 0) {
-            /* defer keyword - deferred cleanup on scope exit */
-            token.type = TOK_DEFER;
-        } else if (strcmp(token.name, "return") == 0) {
-            token.type = TOK_RETURN;
-        } else if (strcmp(token.name, "void") == 0) {
-            token.type = TOK_VOID;
-        } else if (strcmp(token.name, "import") == 0) {
-            /* import keyword - added for module imports */
-            token.type = TOK_IMPORT;
-        } else if (strcmp(token.name, "bool") == 0) {
-            token.type = TOK_BOOL;
-        } else if (strcmp(token.name, "true") == 0) {
-            token.type = TOK_TRUE;
-        } else if (strcmp(token.name, "false") == 0) {
-            token.type = TOK_FALSE;
-        } else {
+            static const struct {
+                const char *name;
+                DriftTokenType type;
+            } keywords[] = {
+                {"i8", TOK_I8}, {"i16", TOK_I16}, {"i32", TOK_I32}, {"i64", TOK_I64},
+                {"ui8", TOK_UI8}, {"ui16", TOK_UI16}, {"ui32", TOK_UI32},
+                {"f32", TOK_F32}, {"f64", TOK_F64},
+                {"str", TOK_STR}, {"char", TOK_CHAR}, {"bool", TOK_BOOL},
+                {"const", TOK_CONST}, {"struct", TOK_STRUCT},
+                {"if", TOK_IF}, {"else", TOK_ELSE},
+                {"while", TOK_WHILE}, {"for", TOK_FOR},
+                {"break", TOK_BREAK}, {"continue", TOK_CONTINUE},
+                {"defer", TOK_DEFER}, {"return", TOK_RETURN}, {"void", TOK_VOID},
+                {"import", TOK_IMPORT}, {"true", TOK_TRUE}, {"false", TOK_FALSE},
+            };
+            size_t i;
             token.type = TOK_IDENT;
+            for (i = 0; i < sizeof(keywords) / sizeof(keywords[0]); i++) {
+                if (strcmp(token.name, keywords[i].name) == 0) {
+                    token.type = keywords[i].type;
+                    break;
+                }
+            }
         }
         return;
     }
 
-    /*
-     * Two-character operators must be checked before single-character ones,
-     * otherwise "==" would become "=" followed by "=".
-     */
-    if (source[source_position] == '=' &&
-        source[source_position + 1] == '=') {
-        token.type = TOK_EQ;
-        set_token_name("==");
-        source_position += 2;
-        return;
-    }
-
-    if (source[source_position] == '!' &&
-        source[source_position + 1] == '=') {
-        token.type = TOK_NEQ;
-        set_token_name("!=");
-        source_position += 2;
-        return;
-    }
-
-    /* Compound assignment operators: +=, -=, *=, /= */
-    if (source[source_position] == '+' &&
-        source[source_position + 1] == '=') {
-        token.type = TOK_PLUS_ASSIGN;
-        set_token_name("+=");
-        source_position += 2;
-        return;
-    }
-
-    if (source[source_position] == '-' &&
-        source[source_position + 1] == '=') {
-        token.type = TOK_MINUS_ASSIGN;
-        set_token_name("-=");
-        source_position += 2;
-        return;
-    }
-
-    if (source[source_position] == '*' &&
-        source[source_position + 1] == '=') {
-        token.type = TOK_STAR_ASSIGN;
-        set_token_name("*=");
-        source_position += 2;
-        return;
-    }
-
-    if (source[source_position] == '/' &&
-        source[source_position + 1] == '=') {
-        token.type = TOK_SLASH_ASSIGN;
-        set_token_name("/=");
-        source_position += 2;
-        return;
-    }
-
-    /* Everything else is a single-character token such as + or ; */
+    /* Two-character operators. */
     {
-        char character = source[source_position++];
-        char tmp[2];
-        tmp[0] = character;
-        tmp[1] = '\0';
-        set_token_name(tmp);
+        static const struct {
+            char first;
+            char second;
+            DriftTokenType type;
+            const char *name;
+        } ops2[] = {
+            {'=', '=', TOK_EQ, "=="},
+            {'!', '=', TOK_NEQ, "!="},
+            {'+', '=', TOK_PLUS_ASSIGN, "+="},
+            {'-', '=', TOK_MINUS_ASSIGN, "-="},
+            {'*', '=', TOK_STAR_ASSIGN, "*="},
+            {'/', '=', TOK_SLASH_ASSIGN, "/="},
+        };
+        size_t i;
+        for (i = 0; i < sizeof(ops2) / sizeof(ops2[0]); i++) {
+            if (source[source_position] == ops2[i].first &&
+                source[source_position + 1] == ops2[i].second) {
+                token.type = ops2[i].type;
+                set_token_name(ops2[i].name);
+                source_position += 2;
+                return;
+            }
+        }
+    }
 
-        switch (character) {
+    /* Single-character tokens. */
+    {
+        char c = source[source_position++];
+        char tmp[2] = {c, '\0'};
+        set_token_name(tmp);
+        switch (c) {
         case '+': token.type = TOK_PLUS;   return;
         case '-': token.type = TOK_MINUS;  return;
         case '*': token.type = TOK_STAR;   return;
@@ -413,7 +342,7 @@ void next_token(void) {
         case ':': token.type = TOK_COLON;  return;
         case '!': token.type = TOK_BANG;   return;
         default:
-            error("unexpected character '%c'", character);
+            error("unexpected character '%c'", c);
         }
     }
 }
@@ -474,6 +403,11 @@ const char *token_type_name(DriftTokenType type) {
     case TOK_SEMI:   return ";";
     case TOK_COMMA:  return ",";
     case TOK_AMP:    return "&";
+    case TOK_OR:     return "|";
+    case TOK_XOR:    return "^";
+    case TOK_TILDE:  return "~";
+    case TOK_QUESTION: return "?";
+    case TOK_COLON:  return ":";
     case TOK_BANG:   return "!";
     case TOK_EOF:    return "end of file";
     }
@@ -481,9 +415,7 @@ const char *token_type_name(DriftTokenType type) {
 }
 
 /*
- * Require the current token to have a particular type, then advance. This
- * keeps parser functions short: expect(TOK_SEMI) means "there must be a
- * semicolon here".
+ * Require the current token to have a particular type, then advance.
  */
 void expect(DriftTokenType type) {
     if (token.type != type) {
@@ -494,41 +426,27 @@ void expect(DriftTokenType type) {
 }
 
 /*
- * The parser sometimes needs to look one token ahead and then rewind.
- * Saving the lexer state is enough because the lexer has no other state.
+ * Save / restore lexer state for one-token lookahead in the parser.
  */
+static char *dup_name_or_null(const char *s) {
+    return s ? dup_cstr(s) : NULL;
+}
+
 LexerState save_lexer(void) {
     LexerState state;
     state.position = source_position;
     state.line = current_line;
     state.token = token;
-    state.token.name = NULL;
-    if (token.name) {
-        size_t n = strlen(token.name) + 1;
-        state.token.name = (char *)malloc(n);
-        if (state.token.name) {
-            memcpy(state.token.name, token.name, n);
-        }
-    }
+    state.token.name = dup_name_or_null(token.name);
     return state;
 }
 
 void restore_lexer(LexerState state) {
     source_position = state.position;
     current_line = state.line;
-    if (token.name) {
-        free(token.name);
-        token.name = NULL;
-    }
+    free(token.name);
     token = state.token;
-    token.name = NULL;
-    if (state.token.name) {
-        size_t n = strlen(state.token.name) + 1;
-        token.name = (char *)malloc(n);
-        if (token.name) {
-            memcpy(token.name, state.token.name, n);
-        }
-    }
+    token.name = dup_name_or_null(state.token.name);
     free(state.token.name);
     state.token.name = NULL;
 }

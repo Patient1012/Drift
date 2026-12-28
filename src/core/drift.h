@@ -127,6 +127,11 @@ typedef enum {
     TOK_SEMI,
     TOK_COMMA,
     TOK_AMP,     /* & address-of */
+    TOK_OR,      /* | */
+    TOK_XOR,     /* ^ */
+    TOK_TILDE,   /* ~ */
+    TOK_QUESTION,/* ? */
+    TOK_COLON,   /* : */
     TOK_BANG,    /* ! heap allocation marker (type suffix) */
 
     TOK_EOF
@@ -235,11 +240,6 @@ extern int type_size(Type type);
 extern int type_desc_size(Type type, int pointer_depth);
 extern const char *type_name(Type type);
 
-/* Struct definition table. */
-extern StructDef struct_defs[MAX_STRUCTS];
-extern int struct_def_count;
-extern int find_struct_def(const char *name);
-extern int add_struct_def(const char *name);
 
 /*
  * Read a type keyword from the current token and advance past it. Defined in
