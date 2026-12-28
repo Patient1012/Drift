@@ -130,4 +130,4 @@ Runs the end-to-end Python suite (61 tests) against the real `drift` binary.
 
 ## License
 
-GNU GPL-3.0 — see `LICENSE`.
+GNU GPL-3.0 — see `LICENSE`. Opensource work should always be opensource.
