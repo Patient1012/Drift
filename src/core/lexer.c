@@ -406,6 +406,11 @@ void next_token(void) {
         case ',': token.type = TOK_COMMA;  return;
         case '.': token.type = TOK_DOT;    return;
         case '&': token.type = TOK_AMP;    return;
+        case '|': token.type = TOK_OR;     return;
+        case '^': token.type = TOK_XOR;    return;
+        case '~': token.type = TOK_TILDE;  return;
+        case '?': token.type = TOK_QUESTION; return;
+        case ':': token.type = TOK_COLON;  return;
         case '!': token.type = TOK_BANG;   return;
         default:
             error("unexpected character '%c'", character);

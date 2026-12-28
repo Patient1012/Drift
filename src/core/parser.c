@@ -35,20 +35,18 @@
  * ================================================================ */
 
 /*
- * Report a fatal error at a specific source line. Used by later phases
- * (code generation) where the current lexer line no longer matches the node
- * being processed, and by the parser when a token carries its own line.
+ * Report a fatal error at a specific source line.
  */
 void error_at(int line, const char *format, ...) {
-    va_list arguments;
+    va_list args;
     if (source_path) {
         fprintf(stderr, "%s:%d: error: ", source_path, line);
     } else {
         fprintf(stderr, "drift:%d: error: ", line);
     }
-    va_start(arguments, format);
-    vfprintf(stderr, format, arguments);
-    va_end(arguments);
+    va_start(args, format);
+    vfprintf(stderr, format, args);
+    va_end(args);
     fprintf(stderr, "\n");
     if (fatal_cleanup) {
         fatal_cleanup();
@@ -57,23 +55,10 @@ void error_at(int line, const char *format, ...) {
 }
 
 /*
- * Report a fatal error at the current line and exit.
+ * Report a fatal error at the current line.
  */
 void error(const char *format, ...) {
-    va_list arguments;
-    if (source_path) {
-        fprintf(stderr, "%s:%d: error: ", source_path, current_line);
-    } else {
-        fprintf(stderr, "drift:%d: error: ", current_line);
-    }
-    va_start(arguments, format);
-    vfprintf(stderr, format, arguments);
-    va_end(arguments);
-    fprintf(stderr, "\n");
-    if (fatal_cleanup) {
-        fatal_cleanup();
-    }
-    exit(1);
+    error_at(current_line, format, NULL);
 }
 
 /*
@@ -106,9 +91,8 @@ int add_float_literal(double value, int is_f32) {
     int i;
 
     for (i = 0; i < float_literal_count; i++) {
-        /* Compare the bit pattern so +0.0 and -0.0 stay distinct. */
         if (float_literals[i].is_f32 == is_f32 &&
-            memcmp(&float_literals[i].value, &value, sizeof(value)) == 0) {
+            float_literals[i].value == value) {
             return i;
         }
     }
