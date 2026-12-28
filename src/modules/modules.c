@@ -131,7 +131,10 @@ int module_register_import(const char *names[], int count) {
             return -1;
         }
 
-        strcpy(imported_modules[imported_module_count].name, names[i]);
+		size_t nameLen = strlen(names[i]);
+		if (nameLen >= sizeof(imported_modules[imported_module_count].name)) return -1;
+		memcpy( imported_modules[imported_module_count].name, names[i],nameLen+1);
+
         imported_modules[imported_module_count].kind =
             (strncmp(names[i], "std.", 4) == 0) ? MODULE_STD : MODULE_USER;
         imported_modules[imported_module_count].resolved = 0;

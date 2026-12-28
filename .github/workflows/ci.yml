@@ -13,10 +13,13 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Configure
-        run: cmake -S simplified -B build -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S src -B build -DCMAKE_BUILD_TYPE=Release
 
       - name: Build
         run: cmake --build build --parallel
+
+      - name: Prepare test assets
+        run: cp -r src/std src/runtime build/
 
       - name: Test
         run: python3 tests/run_tests.py --binary build/drift
@@ -28,10 +31,13 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Configure
-        run: cmake -S simplified -B build -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S src -B build -DCMAKE_BUILD_TYPE=Release
 
       - name: Build
         run: cmake --build build --parallel
+
+      - name: Prepare test assets
+        run: cp -r src/std src/runtime build/
 
       - name: Test
         run: python3 tests/run_tests.py --binary build/drift
@@ -54,11 +60,15 @@ jobs:
 
       - name: Configure
         shell: msys2 {0}
-        run: cmake -S simplified -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 
       - name: Build
         shell: msys2 {0}
         run: cmake --build build
+
+      - name: Prepare test assets
+        shell: msys2 {0}
+        run: cp -r src/std src/runtime build/
 
       - name: Test
         shell: msys2 {0}
