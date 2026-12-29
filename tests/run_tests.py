@@ -408,6 +408,23 @@ class DriftTests(unittest.TestCase):
                 self.assertIn(fragment, text,
                               "%s/%s missing %s" % (target_os, target_arch, fragment))
 
+    def test_i64_binary_arithmetic_uses_64_bits(self):
+        # i64 * i64 must not be truncated to 32 bits (issue #42).
+        source = self.directory / "i64_arith.drf"
+        write(
+            source,
+            "i32 main() {\n"
+            "    i64 a = 100000;\n"
+            "    i64 b = 100000;\n"
+            "    i64 c = a * b;\n"
+            "    i64 d = c / 100000;\n"
+            "    if (d != 100000) { return 1; }\n"
+            "    return 0;\n"
+            "}\n",
+        )
+        result = tool("run", source, cwd=self.directory)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     # ------------------------------------------------------------------
     # Configuration
     # ------------------------------------------------------------------
