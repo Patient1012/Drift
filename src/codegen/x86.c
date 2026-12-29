@@ -1276,13 +1276,22 @@ static void generate_x86_function(struct ASTNode *function) {
                 emit("    mov     BYTE PTR [rbp-%d], %s",
                      locals[i].offset, integer_8[integer_index]);
                 break;
+            case TYPE_I64:
+                emit("    mov     QWORD PTR [rbp-%d], %s",
+                     locals[i].offset, integer_64[integer_index]);
+                break;
             case TYPE_STR:
                 emit("    mov     QWORD PTR [rbp-%d], %s",
                      locals[i].offset, integer_64[integer_index]);
                 break;
             default:
-                emit("    mov     DWORD PTR [rbp-%d], %s",
-                     locals[i].offset, integer_32[integer_index]);
+                if (locals[i].pointer_depth > 0) {
+                    emit("    mov     QWORD PTR [rbp-%d], %s",
+                         locals[i].offset, integer_64[integer_index]);
+                } else {
+                    emit("    mov     DWORD PTR [rbp-%d], %s",
+                         locals[i].offset, integer_32[integer_index]);
+                }
                 break;
             }
             integer_index++;
