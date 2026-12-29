@@ -39,31 +39,6 @@ Target platform_host_arch(void) {
 #endif
 }
 
-const char *platform_os_name(DriftOS os) {
-    switch (os) {
-    case DRIFT_OS_LINUX:   return "linux";
-    case DRIFT_OS_MACOS:   return "macos";
-    case DRIFT_OS_WINDOWS: return "windows";
-    default:               return "unknown";
-    }
-}
-
-const char *platform_arch_name(Target arch) {
-    switch (arch) {
-    case TARGET_X86_64: return "x86_64";
-    case TARGET_ARM64:  return "arm64";
-    default:            return "unknown";
-    }
-}
-
-const char *platform_exe_suffix(DriftOS os) {
-    return os == DRIFT_OS_WINDOWS ? ".exe" : "";
-}
-
-const char *platform_object_suffix(DriftObjectFormat format) {
-    return format == DRIFT_FORMAT_COFF ? ".obj" : ".o";
-}
-
 const char *platform_path_separator(void) {
     return "\\";
 }
