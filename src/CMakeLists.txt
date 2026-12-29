@@ -19,6 +19,7 @@ set(DRIFT_SOURCES
     toolchain/config.c
     modules/modules.c
     runtime/runtime_registry.c
+    toolchain/path_utils.c
 )
 
 if(WIN32)

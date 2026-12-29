@@ -41,34 +41,6 @@ char stdlib_directory[DRIFT_MAX_PATH] = "";
 int stdlib_directory_set = 0;
 
 /*
- * Copy a directory path, ensuring it ends with a path separator.
- * Returns the length of the resulting string.
- */
-static int normalise_directory(char *out, size_t out_size, const char *directory) {
-    size_t length;
-
-    if (!directory || directory[0] == '\0') {
-        out[0] = '\0';
-        return 0;
-    }
-
-    length = strlen(directory);
-    if (length >= out_size) {
-        length = out_size - 1;
-    }
-    memcpy(out, directory, length);
-    out[length] = '\0';
-
-    if (length > 0 && out[length - 1] != platform_path_separator()[0]) {
-        if (length + 1 < out_size) {
-            out[length] = platform_path_separator()[0];
-            out[length + 1] = '\0';
-        }
-    }
-    return (int)strlen(out);
-}
-
-/*
  * Initialise the standard library directory from the environment, the
  * compiler's own directory, or the current working directory.
  */
@@ -81,7 +53,7 @@ void module_init_stdlib_directory(const char *compiler_path) {
     /* 1. Environment variable override. */
     env = getenv("DRIFT_STDLIB_DIR");
     if (env && env[0] != '\0') {
-        normalise_directory(stdlib_directory, sizeof(stdlib_directory), env);
+        path_normalise_directory(stdlib_directory, sizeof(stdlib_directory), env);
         stdlib_directory_set = 1;
         return;
     }
@@ -94,7 +66,7 @@ void module_init_stdlib_directory(const char *compiler_path) {
             platform_path_join(marker, sizeof(marker),
                                candidate, "io.drf") == 0 &&
             platform_file_exists(marker)) {
-            normalise_directory(stdlib_directory, sizeof(stdlib_directory),
+            path_normalise_directory(stdlib_directory, sizeof(stdlib_directory),
                                 candidate);
             stdlib_directory_set = 1;
             return;
@@ -106,7 +78,7 @@ void module_init_stdlib_directory(const char *compiler_path) {
         platform_path_join(marker, sizeof(marker),
                            candidate, "io.drf") == 0 &&
         platform_file_exists(marker)) {
-        normalise_directory(stdlib_directory, sizeof(stdlib_directory), "std");
+        path_normalise_directory(stdlib_directory, sizeof(stdlib_directory), "std");
         stdlib_directory_set = 1;
         return;
     }

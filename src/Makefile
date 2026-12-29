@@ -5,7 +5,7 @@ CFLAGS ?= -std=c11 -Wall -Wextra -O2 -I.
 COMMON_SRCS = core/main.c core/driver.c core/lexer.c core/parser.c \
               core/analysis.c codegen/codegen.c codegen/x86.c codegen/arm.c \
               toolchain/toolchain.c toolchain/config.c modules/modules.c \
-              runtime/runtime_registry.c
+              runtime/runtime_registry.c toolchain/path_utils.c
 
 # Platform-specific process/path layer.
 ifeq ($(OS),Windows_NT)

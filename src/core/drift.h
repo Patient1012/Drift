@@ -815,6 +815,9 @@ const char *platform_path_basename(const char *path);
 int platform_path_is_absolute(const char *path);
 int platform_make_temp_dir(char *out, size_t out_size, const char *prefix);
 
+/* Shared path helper (path_utils.c): copy a directory with trailing separator. */
+int path_normalise_directory(char *out, size_t out_size, const char *directory);
+
 /* ================================================================
  * TOOLCHAIN AND CONFIGURATION
  * ================================================================ */

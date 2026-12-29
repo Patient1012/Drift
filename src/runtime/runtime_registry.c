@@ -54,27 +54,6 @@ static const int runtime_component_count =
 char runtime_directory[DRIFT_MAX_PATH] = "";
 int runtime_directory_set = 0;
 
-static void normalise_directory(char *out, size_t out_size,
-                                const char *directory) {
-    size_t length;
-
-    if (!directory || directory[0] == '\0') {
-        out[0] = '\0';
-        return;
-    }
-    length = strlen(directory);
-    if (length >= out_size) {
-        length = out_size - 1;
-    }
-    memcpy(out, directory, length);
-    out[length] = '\0';
-    if (length > 0 && out[length - 1] != platform_path_separator()[0] &&
-        length + 1 < out_size) {
-        out[length] = platform_path_separator()[0];
-        out[length + 1] = '\0';
-    }
-}
-
 /*
  * Discover the runtime directory in priority order:
  *   1. DRIFT_RUNTIME_DIR
@@ -89,7 +68,7 @@ void runtime_init_directory(const char *compiler_path) {
 
     env = getenv("DRIFT_RUNTIME_DIR");
     if (env && env[0] != '\0') {
-        normalise_directory(runtime_directory, sizeof(runtime_directory), env);
+        path_normalise_directory(runtime_directory, sizeof(runtime_directory), env);
         runtime_directory_set = 1;
         return;
     }
@@ -101,7 +80,7 @@ void runtime_init_directory(const char *compiler_path) {
             platform_path_join(marker, sizeof(marker),
                                candidate, "runtime.h") == 0 &&
             platform_file_exists(marker)) {
-            normalise_directory(runtime_directory, sizeof(runtime_directory),
+            path_normalise_directory(runtime_directory, sizeof(runtime_directory),
                                 candidate);
             runtime_directory_set = 1;
             return;
@@ -112,7 +91,7 @@ void runtime_init_directory(const char *compiler_path) {
         platform_path_join(marker, sizeof(marker),
                            candidate, "runtime.h") == 0 &&
         platform_file_exists(marker)) {
-        normalise_directory(runtime_directory, sizeof(runtime_directory),
+        path_normalise_directory(runtime_directory, sizeof(runtime_directory),
                             "runtime");
         runtime_directory_set = 1;
         return;
