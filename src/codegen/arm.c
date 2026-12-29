@@ -643,7 +643,10 @@ static void generate_arm_statement(struct ASTNode *node) {
         break;
 
     case NODE_VAR_DECL: {
-        struct Local *local = add_local(node->var_decl.name, node->var_decl.type);
+        struct Local *local = add_local_desc(node->var_decl.name, node->var_decl.type,
+                                             node->var_decl.pointer_depth,
+                                             node->var_decl.is_heap,
+                                             node->var_decl.struct_index);
         if (node->var_decl.initializer) {
             generate_arm_expression(node->var_decl.initializer, local->type);
             emit_arm_store_local(local);
@@ -789,11 +792,9 @@ static void generate_arm_statement(struct ASTNode *node) {
                 }
             } else {
                 /* Simple assignment */
-                generate_arm_expression(node->assign.expression, TYPE_I32);
-                emit("    str     w0, [sp, #-16]!");
+                generate_arm_expression(node->assign.expression, field_type);
 
                 addr_offset = local->offset - field_offset;
-                emit("    ldr     w0, [sp], #16");
 
                 switch (field_type) {
                 case TYPE_F64:
@@ -812,6 +813,7 @@ static void generate_arm_statement(struct ASTNode *node) {
                     emit("    strh    w0, [x29, #-%d]", addr_offset);
                     break;
                 case TYPE_STR:
+                case TYPE_I64:
                     emit("    str     x0, [x29, #-%d]", addr_offset);
                     break;
                 default:
