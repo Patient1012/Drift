@@ -389,8 +389,9 @@ Type infer_type(struct ASTNode *node) {
 
 /*
  * Usual arithmetic conversions: f64 wins over f32, and f32 wins over any
- * integer type. This keeps `f32 + f32` single precision while promoting
- * `f32 + f64` (or `f32 + 1.5`) to double.
+ * integer type; i64 wins over i32. This keeps `f32 + f32` single precision
+ * while promoting `f32 + f64` (or `f32 + 1.5`) to double, and `i32 + i64`
+ * to 64-bit integer arithmetic.
  */
 Type binary_operand_type(struct ASTNode *node) {
 	Type left = infer_type(node->binary.left);
@@ -401,6 +402,9 @@ Type binary_operand_type(struct ASTNode *node) {
 	}
 	if (left == TYPE_F32 || right == TYPE_F32) {
 		return TYPE_F32;
+	}
+	if (left == TYPE_I64 || right == TYPE_I64) {
+		return TYPE_I64;
 	}
 	return TYPE_I32;
 }
