@@ -39,6 +39,19 @@ else()
     target_compile_options(drift PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+# The compiler discovers std/ and runtime/ relative to its own executable.
+# Mirror them beside the binary in out-of-tree builds so CTest can run.
+if(NOT CMAKE_CURRENT_BINARY_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    add_custom_command(TARGET drift POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+                ${CMAKE_CURRENT_SOURCE_DIR}/std
+                $<TARGET_FILE_DIR:drift>/std
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+                ${CMAKE_CURRENT_SOURCE_DIR}/runtime
+                $<TARGET_FILE_DIR:drift>/runtime
+    )
+endif()
+
 find_package(Python3 COMPONENTS Interpreter)
 
 if(Python3_Interpreter_FOUND)
