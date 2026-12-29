@@ -74,7 +74,7 @@ void error(const char *format, ...) {
 void *allocate(size_t size) {
     void *memory = calloc(1, size);
     if (!memory) {
-        fprintf(stderr, "minicc: out of memory\n");
+        fprintf(stderr, "drift: out of memory\n");
         exit(1);
     }
     return memory;

@@ -191,7 +191,7 @@ MiniC produces assembly, not an executable.
 
 GCC can take that assembly and turn it into an executable:
 
-    ./minicc program.mc > program.s
+    ./drift program.mc > program.s
     gcc program.s -o program
     ./program
 

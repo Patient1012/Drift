@@ -19,20 +19,16 @@ endif
 
 SRCS = $(COMMON_SRCS) $(PLATFORM_SRCS)
 
-all: $(BIN) minicc
+all: $(BIN)
 
 $(BIN): $(SRCS) core/drift.h modules/modules.h
 	$(CC) $(CFLAGS) -o $@ $(SRCS)
-
-# Keep the old executable name working for existing scripts.
-minicc: $(BIN)
-	cp $(BIN) minicc
 
 test: $(BIN)
 	python3 ../tests/run_tests.py --binary ./$(BIN)
 
 clean:
-	rm -f drift drift.exe minicc minicc.exe *.o *.obj
+	rm -f drift drift.exe *.o *.obj
 	rm -rf build
 
-.PHONY: all minicc test clean
+.PHONY: all test clean

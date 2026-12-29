@@ -90,7 +90,7 @@ With `make`:
 make
 ```
 
-This produces `drift` (and a compatibility copy named `minicc`).
+This produces `drift`.
 
 With CMake:
 
