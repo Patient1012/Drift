@@ -7,7 +7,6 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
 set(DRIFT_SOURCES
-    core/main.c
     core/driver.c
     core/lexer.c
     core/parser.c

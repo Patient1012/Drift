@@ -901,9 +901,6 @@ extern char *read_file(const char *path);
 /* Print usage to stderr. */
 extern void print_usage(void);
 
-/* The entry point (defined in driver.c). */
-extern int drift_main(int argc, char **argv);
-
 /* ================================================================
  * MODULE RESOLUTION
  * ================================================================ */

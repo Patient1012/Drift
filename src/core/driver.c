@@ -1,5 +1,6 @@
 /*
- * driver.c - command-line interface, configuration, and compilation pipeline.
+ * driver.c - program entry point, command-line interface, configuration,
+ *            and compilation pipeline.
  *
  * The language pipeline is unchanged:
  *
@@ -1066,7 +1067,7 @@ static int command_doctor(const DriftConfig *config,
  * ENTRY POINT
  * ================================================================ */
 
-int drift_main(int argc, char **argv) {
+int main(int argc, char **argv) {
     Options options;
     DriftConfig config;
     Toolchain toolchain;
