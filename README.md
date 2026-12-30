@@ -19,14 +19,18 @@ This produces `./drift`. Requires a system assembler
 ```bash
 ./drift build examples/return42.drf -o return42
 ./return42
-echo $?          # 42
+echo $? # bash and zsh
+echo $status # fish
+# 42
 ```
 
 Or build and run in one step:
 
 ```bash
 ./drift run examples/functions.drf
-echo $?          # 120
+echo $? # bash and zsh
+echo $status # fish
+# 120
 ```
 
 A complete Drift program:
