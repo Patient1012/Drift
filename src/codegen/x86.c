@@ -1055,12 +1055,36 @@ static void generate_x86_statement(struct ASTNode *node) {
     case NODE_DEREF_ASSIGN: {
         /* *ptr = expr; evaluate expr, save, evaluate ptr, store */
         struct Local *local = NULL;
-        generate_x86_expression(node->deref_assign.expression, TYPE_I32);
-        emit("    push    rax");
-        generate_x86_expression(node->deref_assign.target, TYPE_I32);
-        emit("    pop     rcx");
+        Type store_type = TYPE_I32;
         if (node->deref_assign.target->type == NODE_IDENTIFIER) {
             local = find_local(node->deref_assign.target->identifier.name);
+            if (local && local->pointer_depth == 1) {
+                store_type = local->type;
+            }
+        }
+        generate_x86_expression(node->deref_assign.expression, store_type);
+        if (is_float_type(store_type)) {
+            if (store_type == TYPE_F64) {
+                emit("    sub     rsp, 8");
+                emit("    movsd   QWORD PTR [rsp], xmm0");
+            } else {
+                emit("    sub     rsp, 4");
+                emit("    movss   DWORD PTR [rsp], xmm0");
+            }
+        } else {
+            emit("    push    rax");
+        }
+        generate_x86_expression(node->deref_assign.target, TYPE_I32);
+        if (is_float_type(store_type)) {
+            if (store_type == TYPE_F64) {
+                emit("    movsd   xmm0, QWORD PTR [rsp]");
+                emit("    add     rsp, 8");
+            } else {
+                emit("    movss   xmm0, DWORD PTR [rsp]");
+                emit("    add     rsp, 4");
+            }
+        } else {
+            emit("    pop     rcx");
         }
         if (local && local->pointer_depth == 1) {
             switch (local->type) {
@@ -1077,6 +1101,16 @@ static void generate_x86_statement(struct ASTNode *node) {
                 break;
             case TYPE_UI16:
                 emit("    mov     WORD PTR [rax], cx");
+                break;
+            case TYPE_F64:
+                emit("    movsd   QWORD PTR [rax], xmm0");
+                break;
+            case TYPE_F32:
+                emit("    movss   DWORD PTR [rax], xmm0");
+                break;
+            case TYPE_STR:
+            case TYPE_I64:
+                emit("    mov     QWORD PTR [rax], rcx");
                 break;
             default:
                 emit("    mov     DWORD PTR [rax], ecx");
