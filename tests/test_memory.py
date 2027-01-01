@@ -182,3 +182,114 @@ class MemoryManagementTests(unittest.TestCase):
         c = self._compile(src)
         self.assertNotEqual(c.returncode, 0)
         self.assertIn("goes out of scope", (c.stderr + c.stdout).lower())
+
+
+class NullabilityTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if helpers.BINARY is None or not Path(helpers.BINARY).exists():
+            raise unittest.SkipTest("drift binary not found: %s" % helpers.BINARY)
+
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp(prefix="drift-null-"))
+
+    def tearDown(self):
+        shutil.rmtree(self.directory, ignore_errors=True)
+
+    def _compile(self, source, name="prog.drf"):
+        path = self.directory / name
+        write(path, source)
+        return tool("compile", path)
+
+    def _build_and_run(self, source, name="prog.drf"):
+        path = self.directory / name
+        exe = executable_name(self.directory, "prog")
+        write(path, source)
+        b = tool("build", path, "-o", str(exe))
+        self.assertEqual(b.returncode, 0, b.stderr + b.stdout)
+        r = subprocess.run([str(exe)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+        return r
+
+    def test_null_literal_compiles(self):
+        src = (
+            "i32 main() {\n"
+            "    i32*? p = null;\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        r = self._build_and_run(src)
+        self.assertEqual(r.returncode, 0)
+
+    def test_non_nullable_pointer_deref_still_works(self):
+        src = (
+            "i32 main() {\n"
+            "    i32 x = 10;\n"
+            "    i32* p = &x;\n"
+            "    *p = 20;\n"
+            "    return x;\n"
+            "}\n"
+        )
+        r = self._build_and_run(src)
+        self.assertEqual(r.returncode, 20)
+
+    def test_nullable_pointer_assigned_null_is_ok(self):
+        src = (
+            "i32 main() {\n"
+            "    i32 x = 7;\n"
+            "    i32*? p = &x;\n"
+            "    p = null;\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        r = self._build_and_run(src)
+        self.assertEqual(r.returncode, 0)
+
+    def test_deref_nullable_pointer_is_error(self):
+        src = (
+            "i32 main() {\n"
+            "    i32*? p = null;\n"
+            "    i32 v = *p;\n"
+            "    return v;\n"
+            "}\n"
+        )
+        c = self._compile(src)
+        self.assertNotEqual(c.returncode, 0)
+        self.assertIn("dereference", (c.stderr + c.stdout).lower())
+        self.assertIn("null", (c.stderr + c.stdout).lower())
+
+    def test_store_through_nullable_pointer_is_error(self):
+        src = (
+            "i32 main() {\n"
+            "    i32*? p = null;\n"
+            "    *p = 5;\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        c = self._compile(src)
+        self.assertNotEqual(c.returncode, 0)
+        self.assertIn("store", (c.stderr + c.stdout).lower())
+
+    def test_assign_null_to_non_nullable_pointer_is_error(self):
+        src = (
+            "i32 main() {\n"
+            "    i32* p = null;\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        c = self._compile(src)
+        self.assertNotEqual(c.returncode, 0)
+        self.assertIn("non-nullable", (c.stderr + c.stdout).lower())
+
+    def test_initialize_nullable_with_variable_address_ok(self):
+        src = (
+            "i32 main() {\n"
+            "    i32 x = 3;\n"
+            "    i32*? p = &x;\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        # A real address may be stored in a nullable pointer (no deref since
+        # the type is nullable).
+        r = self._build_and_run(src)
+        self.assertEqual(r.returncode, 0)
+

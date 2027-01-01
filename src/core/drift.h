@@ -93,6 +93,7 @@ typedef enum {
     TOK_BOOL,
     TOK_TRUE,
     TOK_FALSE,
+    TOK_NULL,   /* null pointer literal */
 
     /* literals */
     TOK_IDENT,   /* ordinary identifier / variable name */
@@ -208,6 +209,7 @@ typedef struct {
     Type base;
     int pointer_depth;
     int is_heap;
+    int is_nullable; /* 1 when this type may hold NULL (written T?) */
     int struct_index; /* index into struct_defs when base == TYPE_STRUCT */
     int enum_index;   /* index into enum_defs when base == TYPE_ENUM */
     int array_length; /* 0 for scalars, >0 for T[N] arrays of the described element type */
@@ -225,6 +227,7 @@ typedef struct {
     Type type;
     int pointer_depth;
     int is_heap;
+    int is_nullable; /* 1 when this field may hold NULL */
     int offset;   /* byte offset from the start of the struct */
     int size;     /* byte size of the field */
 } StructField;
@@ -328,6 +331,7 @@ typedef enum {
     NODE_BINARY,                /* left op right */
     NODE_CALL,                  /* name(arguments...) */
     NODE_NUMBER,                /* an integer or character literal */
+    NODE_NULL,                  /* null pointer literal */
     NODE_FNUMBER,               /* a floating-point literal */
     NODE_STRING,                /* a string literal */
     NODE_IDENTIFIER,            /* a variable name */
@@ -371,11 +375,13 @@ struct ASTNode {
             Type *parameter_types;    /* dynamically allocated array */
             int *parameter_pointer_depths;
             int *parameter_is_heap;
+            int *parameter_is_nullable;
             int parameter_count;
             int parameter_capacity;
             Type return_type;
             int return_pointer_depth;
             int return_is_heap;
+            int return_is_nullable;
             struct ASTNode *body;
         } function;
 
@@ -435,6 +441,7 @@ struct ASTNode {
             Type type;
             int pointer_depth;
             int is_heap; /* owning heap allocation via ! */
+            int is_nullable; /* 1 when this variable may hold NULL */
             int is_const; /* compile-time constant: cannot be reassigned */
             int struct_index; /* index into struct_defs when type == TYPE_STRUCT */
             int enum_index;   /* index into enum_defs when type == TYPE_ENUM */

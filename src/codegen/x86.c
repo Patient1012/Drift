@@ -396,6 +396,11 @@ static void generate_x86_expression(struct ASTNode *node, Type wanted) {
         emit_x86_int_constant(node->number.value, wanted);
         break;
 
+    case NODE_NULL:
+        /* null pointer value: a zero address */
+        emit("    xor     eax, eax");
+        break;
+
     case NODE_STRING: {
         int index = node->string.index;
         emit("    lea     rax, [rip + %s]", string_label(index));

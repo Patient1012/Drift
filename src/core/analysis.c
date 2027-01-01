@@ -22,6 +22,7 @@ typedef struct {
     Type type;
     int pointer_depth;
     int is_heap;
+    int is_nullable; /* 1 when this variable may hold NULL */
     int is_const;
     int array_length;
     int is_param;
@@ -98,8 +99,8 @@ static VarState *lookup(Analyzer *a, const char *name) {
 }
 
 static VarState *declare_var(Analyzer *a, const char *name, Type type,
-                             int pointer_depth, int is_heap, int line,
-                             int is_param, int is_const) {
+                             int pointer_depth, int is_heap, int is_nullable,
+                             int line, int is_param, int is_const) {
     Scope *s;
     VarState *v;
     if (a->scope_count == 0) {
@@ -123,6 +124,7 @@ static VarState *declare_var(Analyzer *a, const char *name, Type type,
     v->type = type;
     v->pointer_depth = pointer_depth;
     v->is_heap = is_heap;
+    v->is_nullable = is_nullable;
     v->is_const = is_const;
     v->is_param = is_param;
     v->decl_line = line;
@@ -141,6 +143,25 @@ static int is_move_call(struct ASTNode *node) {
 static int is_free_call(struct ASTNode *node) {
     return node && node->type == NODE_CALL &&
            strcmp(node->call.name, "free") == 0;
+}
+
+/* Returns 1 when the expression is definitely or possibly NULL: the null
+ * literal itself, or a variable of nullable pointer type. Used to reject
+ * dereferences and stores through possibly-null pointers. */
+static int expr_may_be_null(Analyzer *a, struct ASTNode *expr) {
+    if (!expr) {
+        return 0;
+    }
+    if (expr->type == NODE_NULL) {
+        return 1;
+    }
+    if (expr->type == NODE_IDENTIFIER) {
+        VarState *v = lookup(a, expr->identifier.name);
+        if (v && v->is_nullable) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static void check_use(Analyzer *a, struct ASTNode *node, const char *name) {
@@ -233,6 +254,11 @@ static void analyze_expr(Analyzer *a, struct ASTNode *node) {
         break;
     case NODE_DEREF:
         analyze_expr(a, node->unary.operand);
+        /* Dereferencing a possibly-null pointer is unsafe. */
+        if (expr_may_be_null(a, node->unary.operand)) {
+            error_at(node->line,
+                     "cannot dereference possibly-null pointer; check for null first");
+        }
         break;
     case NODE_ARRAY_INIT:
         for (i = 0; i < node->array_init.count; i++) {
@@ -304,7 +330,8 @@ static void analyze_stmt(Analyzer *a, struct ASTNode *node) {
     case NODE_VAR_DECL: {
         VarState *v = declare_var(a, node->var_decl.name, node->var_decl.type,
                                   node->var_decl.pointer_depth, node->var_decl.is_heap,
-                                  node->line, 0, node->var_decl.is_const);
+                                  node->var_decl.is_nullable, node->line, 0,
+                                  node->var_decl.is_const);
         if (node->var_decl.array_length > 0) {
             v->array_length = node->var_decl.array_length;
         }
@@ -334,6 +361,12 @@ static void analyze_stmt(Analyzer *a, struct ASTNode *node) {
                 analyze_expr(a, init);
             } else {
                 analyze_expr(a, init);
+            }
+            /* NULL (or a nullable value) may not initialize a non-nullable pointer. */
+            if (expr_may_be_null(a, init) && !v->is_nullable) {
+                error_at(node->line,
+                         "cannot initialize non-nullable pointer '%s' with NULL",
+                         v->name);
             }
         }
         break;
@@ -390,11 +423,22 @@ static void analyze_stmt(Analyzer *a, struct ASTNode *node) {
                 }
             }
         }
+        /* NULL (or a nullable value) may not be assigned to a non-nullable pointer. */
+        if (v && !v->is_nullable && expr_may_be_null(a, expr)) {
+            error_at(node->line,
+                     "cannot assign NULL to non-nullable pointer '%s'",
+                     v->name);
+        }
         break;
     }
     case NODE_DEREF_ASSIGN:
         analyze_expr(a, node->deref_assign.target);
         analyze_expr(a, node->deref_assign.expression);
+        /* Storing through a possibly-null pointer is unsafe. */
+        if (expr_may_be_null(a, node->deref_assign.target)) {
+            error_at(node->line,
+                     "cannot store through possibly-null pointer; check for null first");
+        }
         break;
     case NODE_INDEX_ASSIGN: {
         VarState *v = lookup(a, node->index_assign.name);
@@ -538,6 +582,8 @@ static void analyze_function(struct ASTNode *function) {
                         ? function->function.parameter_pointer_depths[i] : 0,
                     function->function.parameter_is_heap
                         ? function->function.parameter_is_heap[i] : 0,
+                    function->function.parameter_is_nullable
+                        ? function->function.parameter_is_nullable[i] : 0,
                     function->line,
                     1,  /* is_param */
                     0); /* is_const: parameters are not const */

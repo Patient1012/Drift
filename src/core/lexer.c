@@ -275,6 +275,7 @@ void next_token(void) {
                 {"break", TOK_BREAK}, {"continue", TOK_CONTINUE},
                 {"defer", TOK_DEFER}, {"return", TOK_RETURN}, {"void", TOK_VOID},
                 {"import", TOK_IMPORT}, {"true", TOK_TRUE}, {"false", TOK_FALSE},
+                {"null", TOK_NULL},
             };
             size_t i;
             token.type = TOK_IDENT;
@@ -370,6 +371,7 @@ const char *token_type_name(DriftTokenType type) {
     case TOK_ENUM:   return "enum";
     case TOK_TRUE:   return "true";
     case TOK_FALSE:  return "false";
+    case TOK_NULL:   return "null";
     case TOK_IF:     return "if";
     case TOK_ELSE:   return "else";
     case TOK_WHILE:  return "while";

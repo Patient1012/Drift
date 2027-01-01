@@ -524,6 +524,7 @@ TypeSpec parse_type_spec(void) {
     spec.base = TYPE_I32;
     spec.pointer_depth = 0;
     spec.is_heap = 0;
+    spec.is_nullable = 0;
     spec.struct_index = 0;
     spec.enum_index = 0;
     spec.array_length = 0;
@@ -589,6 +590,12 @@ TypeSpec parse_type_spec(void) {
         next_token();
     }
 
+    /* Nullable marker: i32*? or i32? — the value may be NULL. */
+    if (token.type == TOK_QUESTION) {
+        spec.is_nullable = 1;
+        next_token();
+    }
+
     /* Fixed-size stack array suffix: i32[4] */
     if (token.type == TOK_LBRACKET) {
         spec.array_length = parse_array_suffix();
@@ -625,10 +632,13 @@ struct ASTNode *new_node(NodeType type) {
             INITIAL_PARAMETER_CAPACITY * sizeof(int));
         node->function.parameter_is_heap = (int *)allocate(
             INITIAL_PARAMETER_CAPACITY * sizeof(int));
+        node->function.parameter_is_nullable = (int *)allocate(
+            INITIAL_PARAMETER_CAPACITY * sizeof(int));
         node->function.parameter_count = 0;
         node->function.parameter_capacity = INITIAL_PARAMETER_CAPACITY;
         node->function.return_pointer_depth = 0;
         node->function.return_is_heap = 0;
+        node->function.return_is_nullable = 0;
         break;
     case NODE_BLOCK:
         node->block.statements = (struct ASTNode **)allocate(
@@ -716,6 +726,12 @@ struct ASTNode *parse_primary(void) {
     if (token.type == TOK_FALSE) {
         struct ASTNode *node = new_node(NODE_NUMBER);
         node->number.value = 0;
+        next_token();
+        return node;
+    }
+
+    if (token.type == TOK_NULL) {
+        struct ASTNode *node = new_node(NODE_NULL);
         next_token();
         return node;
     }
@@ -1146,6 +1162,7 @@ struct ASTNode *parse_statement(void) {
                 initializer->var_decl.type = spec.base;
                 initializer->var_decl.pointer_depth = spec.pointer_depth;
                 initializer->var_decl.is_heap = spec.is_heap;
+                initializer->var_decl.is_nullable = spec.is_nullable;
                 initializer->var_decl.struct_index = spec.struct_index;
                 initializer->var_decl.enum_index = spec.enum_index;
                 strcpy(initializer->var_decl.name, name);
@@ -1264,6 +1281,7 @@ struct ASTNode *parse_statement(void) {
         node->var_decl.type = spec.base;
         node->var_decl.pointer_depth = spec.pointer_depth;
         node->var_decl.is_heap = spec.is_heap;
+        node->var_decl.is_nullable = spec.is_nullable;
         node->var_decl.is_const = is_const;
         node->var_decl.struct_index = spec.struct_index;
         node->var_decl.enum_index = spec.enum_index;
@@ -1496,6 +1514,7 @@ static void grow_parameters(struct ASTNode *node) {
     node->function.parameter_types = (Type *)grow_to(node->function.parameter_types, new_cap, sizeof(Type));
     node->function.parameter_pointer_depths = (int *)grow_to(node->function.parameter_pointer_depths, new_cap, sizeof(int));
     node->function.parameter_is_heap = (int *)grow_to(node->function.parameter_is_heap, new_cap, sizeof(int));
+    node->function.parameter_is_nullable = (int *)grow_to(node->function.parameter_is_nullable, new_cap, sizeof(int));
     node->function.parameter_capacity = new_cap;
 }
 
@@ -1520,6 +1539,7 @@ struct ASTNode *parse_function(void) {
         node->function.return_type = ret.base;
         node->function.return_pointer_depth = ret.pointer_depth;
         node->function.return_is_heap = ret.is_heap;
+        node->function.return_is_nullable = ret.is_nullable;
     }
     if (token.type != TOK_IDENT) {
         error("expected a function name");
@@ -1565,6 +1585,7 @@ struct ASTNode *parse_function(void) {
             node->function.parameter_types[node->function.parameter_count] = pspec.base;
             node->function.parameter_pointer_depths[node->function.parameter_count] = pspec.pointer_depth;
             node->function.parameter_is_heap[node->function.parameter_count] = pspec.is_heap;
+            node->function.parameter_is_nullable[node->function.parameter_count] = pspec.is_nullable;
             if (token.type != TOK_IDENT) {
                 error("expected a parameter name");
             }
@@ -1668,6 +1689,7 @@ struct ASTNode *parse_struct_decl(void) {
             field->type = fspec.base;
             field->pointer_depth = fspec.pointer_depth;
             field->is_heap = fspec.is_heap;
+            field->is_nullable = fspec.is_nullable;
 
             /* Field size: pointers are 8 bytes; otherwise type_size. */
             if (field->pointer_depth > 0) {

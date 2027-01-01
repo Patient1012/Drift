@@ -38,6 +38,7 @@ def main():
     suite.addTests(loader.loadTestsFromTestCase(test_drift.DriftTests))
     suite.addTests(loader.loadTestsFromTestCase(test_enums.EnumTests))
     suite.addTests(loader.loadTestsFromTestCase(test_memory.MemoryManagementTests))
+    suite.addTests(loader.loadTestsFromTestCase(test_memory.NullabilityTests))
     suite.addTests(loader.loadTestsFromTestCase(test_runtime.RuntimeTests))
 
     runner = unittest.TextTestRunner(verbosity=2)
