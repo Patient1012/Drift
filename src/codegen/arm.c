@@ -47,6 +47,13 @@ static int in_loop;
 
 /* Integer results live in w0; float results live in s0/d0. */
 static void emit_arm_convert(Type from, Type to) {
+    /* C enums are int-compatible for arithmetic and conversions. */
+    if (from == TYPE_ENUM) {
+        from = TYPE_I32;
+    }
+    if (to == TYPE_ENUM) {
+        to = TYPE_I32;
+    }
     if (from == to) {
         return;
     }
@@ -93,6 +100,10 @@ static void emit_arm_convert(Type from, Type to) {
 
 /* Load a local into w0 (or s0/d0 for floats), sign-extending narrow types. */
 static void emit_arm_load_local(struct Local *local, Type wanted) {
+    if (local->pointer_depth > 0) {
+        emit("    ldr     x0, [x29, #-%d]", local->offset);
+        return;
+    }
     switch (local->type) {
     case TYPE_F64:
         emit("    ldr     d0, [x29, #-%d]", local->offset);
@@ -129,6 +140,10 @@ static void emit_arm_load_local(struct Local *local, Type wanted) {
 
 /* Store the low bits of w0/s0/d0 according to the variable's type. */
 static void emit_arm_store_local(struct Local *local) {
+    if (local->pointer_depth > 0) {
+        emit("    str     x0, [x29, #-%d]", local->offset);
+        return;
+    }
     switch (local->type) {
     case TYPE_F64:
         emit("    str     d0, [x29, #-%d]", local->offset);
@@ -203,6 +218,36 @@ static void emit_arm_float_compare(DriftTokenType op, Type float_type) {
     }
 }
 
+/* Materialise an integer constant (literal or enumerator) and convert. */
+static void emit_arm_int_constant(int value, Type wanted) {
+    if (wanted == TYPE_I64) {
+        uint64_t uval = (uint64_t)value;
+        emit("    movz    x0, #%u", (unsigned)(uval & 0xFFFFu));
+        if ((uval >> 16) & 0xFFFFu) {
+            emit("    movk    x0, #%u, lsl #16",
+                 (unsigned)((uval >> 16) & 0xFFFFu));
+        }
+        if ((uval >> 32) & 0xFFFFu) {
+            emit("    movk    x0, #%u, lsl #32",
+                 (unsigned)((uval >> 32) & 0xFFFFu));
+        }
+        if ((uval >> 48) & 0xFFFFu) {
+            emit("    movk    x0, #%u, lsl #48",
+                 (unsigned)((uval >> 48) & 0xFFFFu));
+        }
+    } else if (value >= 0 && value <= 65535) {
+        emit("    mov     w0, #%d", value);
+    }
+	else {
+        emit("    mov     w0, #%d", value & 0xFFFF);
+        if (value >> 16) {
+            emit("    movk    w0, #%d, lsl #16",
+                 (value >> 16) & 0xFFFF);
+        }
+    }
+    emit_arm_convert(TYPE_I32, wanted);
+}
+
 /*
  * ARM64 version of the expression generator. Integer results are left in
  * w0, double results in d0. The tree walk mirrors the x86-64 backend.
@@ -210,32 +255,7 @@ static void emit_arm_float_compare(DriftTokenType op, Type float_type) {
 static void generate_arm_expression(struct ASTNode *node, Type wanted) {
     switch (node->type) {
     case NODE_NUMBER:
-        if (wanted == TYPE_I64) {
-            uint64_t uval = (uint64_t)node->number.value;
-            emit("    movz    x0, #%u", (unsigned)(uval & 0xFFFFu));
-            if ((uval >> 16) & 0xFFFFu) {
-                emit("    movk    x0, #%u, lsl #16",
-                     (unsigned)((uval >> 16) & 0xFFFFu));
-            }
-            if ((uval >> 32) & 0xFFFFu) {
-                emit("    movk    x0, #%u, lsl #32",
-                     (unsigned)((uval >> 32) & 0xFFFFu));
-            }
-            if ((uval >> 48) & 0xFFFFu) {
-                emit("    movk    x0, #%u, lsl #48",
-                     (unsigned)((uval >> 48) & 0xFFFFu));
-            }
-        } else if (node->number.value >= 0 && node->number.value <= 65535) {
-            emit("    mov     w0, #%d", node->number.value);
-        }
-		else {
-            emit("    mov     w0, #%d", node->number.value & 0xFFFF);
-            if (node->number.value >> 16) {
-                emit("    movk    w0, #%d, lsl #16",
-                     (node->number.value >> 16) & 0xFFFF);
-            }
-        }
-        emit_arm_convert(TYPE_I32, wanted);
+        emit_arm_int_constant(node->number.value, wanted);
         break;
 
     case NODE_STRING: {
@@ -290,7 +310,12 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
     }
     case NODE_IDENTIFIER: {
         struct Local *local = find_local(node->identifier.name);
+        int enum_value;
         if (!local) {
+            if (find_enum_constant(node->identifier.name, &enum_value)) {
+                emit_arm_int_constant(enum_value, wanted);
+                break;
+            }
             error_at(node->line, "undefined variable '%s'",
                      node->identifier.name);
         }
@@ -1067,8 +1092,13 @@ static void generate_arm_function(struct ASTNode *function) {
                      integer_index, locals[i].offset);
                 break;
             default:
-                emit("    str     w%d, [x29, #-%d]",
-                     integer_index, locals[i].offset);
+                if (locals[i].pointer_depth > 0) {
+                    emit("    str     x%d, [x29, #-%d]",
+                         integer_index, locals[i].offset);
+                } else {
+                    emit("    str     w%d, [x29, #-%d]",
+                         integer_index, locals[i].offset);
+                }
                 break;
             }
             integer_index++;
@@ -1115,7 +1145,9 @@ void generate_arm_program(struct ASTNode *program) {
 
     for (i = 0; i < program->program.function_count; i++) {
         struct ASTNode *function = program->program.functions[i];
-        if (function->type == NODE_STRUCT_DECL || !function->function.body) {
+        if (function->type == NODE_STRUCT_DECL ||
+            function->type == NODE_ENUM_DECL ||
+            !function->function.body) {
             continue;
         }
         generate_arm_function(function);

@@ -75,6 +75,7 @@ typedef enum {
 
     /* compound types */
     TOK_STRUCT,
+    TOK_ENUM,
 
     /* keywords */
     TOK_IF,
@@ -194,6 +195,7 @@ typedef enum {
     TYPE_F32,
     TYPE_F64,
     TYPE_STRUCT,
+    TYPE_ENUM,
 } Type;
 
 typedef struct {
@@ -201,10 +203,14 @@ typedef struct {
     int pointer_depth;
     int is_heap;
     int struct_index; /* index into struct_defs when base == TYPE_STRUCT */
+    int enum_index;   /* index into enum_defs when base == TYPE_ENUM */
 } TypeSpec;
 
 #define MAX_STRUCTS 32
 #define MAX_STRUCT_FIELDS 16
+#define MAX_ENUMS 32
+#define MAX_ENUMERATORS 64
+#define MAX_ENUM_CONSTANTS 256
 
 /* A single field within a struct definition. */
 typedef struct {
@@ -233,6 +239,38 @@ extern int find_struct_def(const char *name);
 
 /* Register a struct definition. Returns its index. */
 extern int add_struct_def(const char *name);
+
+/* A single named enumerator within an enum definition. */
+typedef struct {
+    char name[MAX_NAME];
+    int value;
+} EnumConstant;
+
+/* A compiled enum definition. Enumerator values are C-style int constants. */
+typedef struct {
+    char name[MAX_NAME];
+    EnumConstant constants[MAX_ENUMERATORS];
+    int constant_count;
+} EnumDef;
+
+/* Global enum definition table and flat enumerator constant table. */
+extern EnumDef enum_defs[MAX_ENUMS];
+extern int enum_def_count;
+extern EnumConstant enum_constants[MAX_ENUM_CONSTANTS];
+extern int enum_constant_count;
+
+/* Look up an enum definition by tag name. Returns index, or -1 if not found. */
+extern int find_enum_def(const char *name);
+
+/* Register an enum definition. Returns its index. */
+extern int add_enum_def(const char *name);
+
+/* Register an enumerator constant. Errors on a duplicate name. */
+extern int add_enum_constant(const char *name, int value, int enum_index);
+
+/* Look up an enumerator constant by name. Returns 1 and sets *value_out,
+ * or returns 0 if the name is not an enumerator. */
+extern int find_enum_constant(const char *name, int *value_out);
 
 extern int is_float_type(Type type);
 extern int is_pointer_like(int pointer_depth, int is_heap);
@@ -291,6 +329,7 @@ typedef enum {
     NODE_STRUCT_DECL,           /* struct Name { ... }; (top-level declaration) */
     NODE_STRUCT_ACCESS,         /* expr.field */
     NODE_STRUCT_TYPE,           /* struct Name used as a type */
+    NODE_ENUM_DECL,             /* enum Name { ... }; (top-level declaration) */
 } NodeType;
 
 struct ASTNode;
@@ -386,6 +425,7 @@ struct ASTNode {
             int is_heap; /* owning heap allocation via ! */
             int is_const; /* compile-time constant: cannot be reassigned */
             int struct_index; /* index into struct_defs when type == TYPE_STRUCT */
+            int enum_index;   /* index into enum_defs when type == TYPE_ENUM */
             struct ASTNode *initializer;
         } var_decl;
 
@@ -494,6 +534,12 @@ struct ASTNode {
             char name[MAX_NAME];
             int struct_index;  /* index into struct_defs */
         } struct_type;
+
+        /* NODE_ENUM_DECL: enum Name { A, B = 2, ... }; */
+        struct {
+            char name[MAX_NAME];
+            int enum_index;    /* index into enum_defs */
+        } enum_decl;
     };
 };
 

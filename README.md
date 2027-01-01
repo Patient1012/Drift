@@ -97,7 +97,9 @@ cleanup runs when a scope exits.
 `i8`, `i16`, `i32`, `i64`, `char`, `bool`, `f32`, `f64` — widths you control,
 arithmetic that behaves predictably. Narrow integers load sign- or
 zero-extended; floating-point follows binary32/binary64 semantics with IEEE
-754 NaN handling. No silent surprises.
+754 NaN handling. No silent surprises. C-style enums
+(`enum Color { RED, GREEN = 4, BLUE };`) provide file-scope integer constants
+and an `enum Color` type with 32-bit integer semantics.
 
 ### Build for any target from one compiler
 Generate x86-64 or ARM64 assembly for Linux, macOS, or Windows with
@@ -130,7 +132,7 @@ cd src
 make test
 ```
 
-Runs the end-to-end Python suite (61 tests) against the real `drift` binary.
+Runs the end-to-end Python suite (74 tests) against the real `drift` binary.
 
 ## License
 

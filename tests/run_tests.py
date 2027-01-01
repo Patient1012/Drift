@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Entry point for the Drift end-to-end test suite.
 
-Runs all test modules (test_drift, test_memory, test_runtime).
+Runs all test modules (test_drift, test_enums, test_memory, test_runtime).
 
 Usage: python3 tests/run_tests.py --binary ./drift
 """
@@ -19,6 +19,7 @@ if tests_dir not in sys.path:
 
 import helpers
 import test_drift
+import test_enums
 import test_memory
 import test_runtime
 
@@ -33,6 +34,7 @@ def main():
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
     suite.addTests(loader.loadTestsFromTestCase(test_drift.DriftTests))
+    suite.addTests(loader.loadTestsFromTestCase(test_enums.EnumTests))
     suite.addTests(loader.loadTestsFromTestCase(test_memory.MemoryManagementTests))
     suite.addTests(loader.loadTestsFromTestCase(test_runtime.RuntimeTests))
 

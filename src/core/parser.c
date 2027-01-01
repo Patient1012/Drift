@@ -94,6 +94,11 @@ int float_literal_count;
 StructDef struct_defs[MAX_STRUCTS];
 int struct_def_count;
 
+EnumDef enum_defs[MAX_ENUMS];
+int enum_def_count;
+EnumConstant enum_constants[MAX_ENUM_CONSTANTS];
+int enum_constant_count;
+
 int add_float_literal(double value, int is_f32) {
     int i;
 
@@ -150,6 +155,74 @@ int add_struct_def(const char *name) {
     def->field_count = 0;
     def->total_size = 0;
     return struct_def_count++;
+}
+
+/* ================================================================
+ * ENUM DEFINITION AND CONSTANT TABLES
+ * ================================================================ */
+
+int find_enum_def(const char *name) {
+    int i;
+    for (i = 0; i < enum_def_count; i++) {
+        if (strcmp(enum_defs[i].name, name) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+int add_enum_def(const char *name) {
+    EnumDef *def;
+    if (find_enum_def(name) >= 0) {
+        error("redefinition of enum '%s'", name);
+    }
+    if (enum_def_count >= MAX_ENUMS) {
+        error("too many enum definitions");
+    }
+    def = &enum_defs[enum_def_count];
+    memset(def, 0, sizeof(*def));
+    strncpy(def->name, name, MAX_NAME - 1);
+    def->name[MAX_NAME - 1] = '\0';
+    def->constant_count = 0;
+    return enum_def_count++;
+}
+
+int add_enum_constant(const char *name, int value, int enum_index) {
+    EnumDef *def;
+    if (find_enum_constant(name, NULL)) {
+        error("redefinition of enumerator '%s'", name);
+    }
+    if (enum_constant_count >= MAX_ENUM_CONSTANTS) {
+        error("too many enumerator constants");
+    }
+    def = &enum_defs[enum_index];
+    if (def->constant_count >= MAX_ENUMERATORS) {
+        error("too many enumerators in enum '%s'", def->name);
+    }
+
+    strncpy(enum_constants[enum_constant_count].name, name, MAX_NAME - 1);
+    enum_constants[enum_constant_count].name[MAX_NAME - 1] = '\0';
+    enum_constants[enum_constant_count].value = value;
+    enum_constant_count++;
+
+    strncpy(def->constants[def->constant_count].name, name, MAX_NAME - 1);
+    def->constants[def->constant_count].name[MAX_NAME - 1] = '\0';
+    def->constants[def->constant_count].value = value;
+    def->constant_count++;
+    return value;
+}
+
+int find_enum_constant(const char *name, int *value_out) {
+    int i;
+    for (i = 0; i < enum_constant_count; i++) {
+        if (strcmp(enum_constants[i].name, name) == 0) {
+            if (value_out) {
+                *value_out = enum_constants[i].value;
+            }
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* ================================================================
@@ -253,6 +326,7 @@ const char *type_name(Type type) {
     case TYPE_F32:  return "f32";
     case TYPE_F64:  return "f64";
     case TYPE_STRUCT: return "struct";
+    case TYPE_ENUM:  return "enum";
     }
     return "unknown type";
 }
@@ -266,7 +340,8 @@ int is_type_token(DriftTokenType type) {
     return type == TOK_I8 || type == TOK_I16 || type == TOK_I32 ||
            type == TOK_UI8 || type == TOK_UI16 || type == TOK_UI32 ||
            type == TOK_I64 || type == TOK_F32 || type == TOK_F64 ||
-           type == TOK_CHAR || type == TOK_BOOL || type == TOK_STR;
+           type == TOK_CHAR || type == TOK_BOOL || type == TOK_STR ||
+           type == TOK_ENUM;
 }
 
 /*
@@ -319,7 +394,18 @@ TypeSpec parse_type_spec(void) {
         if (spec.struct_index < 0) {
             error("undefined struct '%s'", token.name);
         }
+        break;
+    }
+    case TOK_ENUM: {
         next_token();
+        if (token.type != TOK_IDENT) {
+            error("expected enum name after 'enum'");
+        }
+        spec.base = TYPE_ENUM;
+        spec.enum_index = find_enum_def(token.name);
+        if (spec.enum_index < 0) {
+            error("undefined enum '%s'", token.name);
+        }
         break;
     }
     default:
@@ -414,6 +500,7 @@ struct ASTNode *parse_expression(void);
 struct ASTNode *parse_statement(void);
 struct ASTNode *parse_import_statement(void);
 struct ASTNode *parse_struct_decl(void);
+struct ASTNode *parse_enum_decl(void);
 static void grow_call_arguments(struct ASTNode *node);
 
 /* ================================================================
@@ -865,6 +952,8 @@ struct ASTNode *parse_statement(void) {
                 initializer->var_decl.type = spec.base;
                 initializer->var_decl.pointer_depth = spec.pointer_depth;
                 initializer->var_decl.is_heap = spec.is_heap;
+                initializer->var_decl.struct_index = spec.struct_index;
+                initializer->var_decl.enum_index = spec.enum_index;
                 strcpy(initializer->var_decl.name, name);
                 initializer->var_decl.initializer = parse_expression();
             }
@@ -971,10 +1060,7 @@ struct ASTNode *parse_statement(void) {
         return node;
     }
 
-    if (token.type == TOK_I8 || token.type == TOK_I16 || token.type == TOK_I32 ||
-        token.type == TOK_UI8 || token.type == TOK_UI16 || token.type == TOK_UI32 ||
-        token.type == TOK_I64 || token.type == TOK_CHAR || token.type == TOK_F32 ||
-        token.type == TOK_F64 || token.type == TOK_BOOL || token.type == TOK_STR) {
+    if (is_type_token(token.type)) {
         struct ASTNode *node;
         TypeSpec spec = parse_type_spec();
 
@@ -984,6 +1070,7 @@ struct ASTNode *parse_statement(void) {
         node->var_decl.is_heap = spec.is_heap;
         node->var_decl.is_const = is_const;
         node->var_decl.struct_index = spec.struct_index;
+        node->var_decl.enum_index = spec.enum_index;
         if (token.type != TOK_IDENT) {
             error("expected a variable name after '%s'", type_name(spec.base));
         }
@@ -1375,6 +1462,113 @@ struct ASTNode *parse_struct_decl(void) {
 }
 
 /*
+ * Evaluate an integer constant expression used as an enumerator value.
+ * C-style enum values may be negative, reference earlier enumerators, and
+ * use the integer arithmetic operators.
+ */
+static int eval_enum_const_expr(struct ASTNode *node) {
+    int left;
+    int right;
+
+    if (!node) {
+        error("expected an integer constant expression in enum");
+    }
+    switch (node->type) {
+    case NODE_NUMBER:
+        return node->number.value;
+    case NODE_IDENTIFIER: {
+        int value;
+        if (find_enum_constant(node->identifier.name, &value)) {
+            return value;
+        }
+        error_at(node->line, "undefined enumerator '%s' in enum constant expression",
+                 node->identifier.name);
+        return 0;
+    }
+    case NODE_BINARY:
+        left = eval_enum_const_expr(node->binary.left);
+        right = eval_enum_const_expr(node->binary.right);
+        switch (node->binary.op) {
+        case TOK_PLUS:  return left + right;
+        case TOK_MINUS: return left - right;
+        case TOK_STAR:  return left * right;
+        case TOK_SLASH:
+            if (right == 0) {
+                error_at(node->line, "division by zero in enum constant expression");
+            }
+            return left / right;
+        default:
+            error_at(node->line, "invalid operator in enum constant expression");
+            return 0;
+        }
+    default:
+        error_at(node->line, "expected an integer constant expression in enum");
+        return 0;
+    }
+}
+
+/*
+ * Parse a C-style enum declaration:
+ *
+ *     enum Name {
+ *         A,
+ *         B = 10,
+ *         C,
+ *     };
+ *
+ * Enumerators start at 0 and increment by 1 unless given an explicit integer
+ * constant value. They are registered as file-scope integer constants, so they
+ * can be used anywhere an integer expression is expected.
+ */
+struct ASTNode *parse_enum_decl(void) {
+    struct ASTNode *node;
+    char name[MAX_NAME];
+    int enum_index;
+    int next_value = 0;
+
+    expect(TOK_ENUM);
+    if (token.type != TOK_IDENT) {
+        error("expected enum name after 'enum'");
+    }
+    strcpy(name, token.name);
+    next_token();
+
+    enum_index = add_enum_def(name);
+    node = new_node(NODE_ENUM_DECL);
+    strcpy(node->enum_decl.name, name);
+    node->enum_decl.enum_index = enum_index;
+
+    expect(TOK_LBRACE);
+
+    while (token.type != TOK_RBRACE && token.type != TOK_EOF) {
+        char enumerator[MAX_NAME];
+        if (token.type != TOK_IDENT) {
+            error("expected enumerator name in enum '%s'", name);
+        }
+        strcpy(enumerator, token.name);
+        next_token();
+
+        if (token.type == TOK_ASSIGN) {
+            next_token();
+            next_value = eval_enum_const_expr(parse_expression());
+        }
+
+        add_enum_constant(enumerator, next_value, enum_index);
+        next_value++;
+
+        if (token.type == TOK_COMMA) {
+            next_token();
+        } else {
+            break;
+        }
+    }
+
+    expect(TOK_RBRACE);
+    expect(TOK_SEMI);
+    return node;
+}
+
+/*
  * A Drift file is a list of import statements and function declarations.
  * Import statements may appear anywhere at the top level.
  */
@@ -1408,6 +1602,42 @@ struct ASTNode *parse_program(void) {
             }
             program->program.functions[program->program.function_count++] =
                 parse_struct_decl();
+        } else if (token.type == TOK_ENUM) {
+            /* `enum Tag { ... };` declares an enum, while `enum Tag name(...)`
+             * (or `enum Tag* name(...)`) is a function returning that enum.
+             * Look past the tag to tell them apart and report a clear error
+             * for a malformed enum declaration. */
+            LexerState saved = save_lexer();
+            int enum_line = token.line;
+            char enum_tag[MAX_NAME];
+            int is_enum_decl = 0;
+            next_token(); /* 'enum' */
+            if (token.type != TOK_IDENT) {
+                error_at(enum_line, "expected enum name after 'enum'");
+            }
+            strcpy(enum_tag, token.name);
+            next_token(); /* tag */
+            if (token.type == TOK_LBRACE) {
+                is_enum_decl = 1;
+            } else if (token.type == TOK_STAR || token.type == TOK_BANG) {
+                is_enum_decl = 0; /* pointer/heap return type */
+            } else if (token.type == TOK_IDENT) {
+                next_token(); /* function name */
+                if (token.type != TOK_LPAREN) {
+                    error_at(enum_line, "expected '{' after enum name '%s'",
+                             enum_tag);
+                }
+            } else {
+                error_at(enum_line, "expected '{' after enum name '%s'",
+                         enum_tag);
+            }
+            restore_lexer(saved);
+
+            if (program->program.function_count >= program->program.function_capacity) {
+                grow_program_functions(program);
+            }
+            program->program.functions[program->program.function_count++] =
+                is_enum_decl ? parse_enum_decl() : parse_function();
         } else {
             if (program->program.function_count >= program->program.function_capacity) {
                 grow_program_functions(program);

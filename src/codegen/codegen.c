@@ -230,7 +230,8 @@ struct ASTNode *find_function(const char *name) {
 	/* Try the full name first. */
 	for (i = 0; i < program_root->program.function_count; i++) {
 		struct ASTNode *function = program_root->program.functions[i];
-		if (strcmp(function->function.name, name) == 0) {
+		if (function->type == NODE_FUNCTION &&
+			strcmp(function->function.name, name) == 0) {
 			return function;
 		}
 	}
@@ -241,7 +242,8 @@ struct ASTNode *find_function(const char *name) {
 		strcpy(bare, dot + 1);
 		for (i = 0; i < program_root->program.function_count; i++) {
 			struct ASTNode *function = program_root->program.functions[i];
-			if (strcmp(function->function.name, bare) == 0) {
+			if (function->type == NODE_FUNCTION &&
+				strcmp(function->function.name, bare) == 0) {
 				return function;
 			}
 		}
@@ -396,6 +398,14 @@ Type infer_type(struct ASTNode *node) {
 Type binary_operand_type(struct ASTNode *node) {
 	Type left = infer_type(node->binary.left);
 	Type right = infer_type(node->binary.right);
+
+	/* C enums have integer (int) arithmetic semantics. */
+	if (left == TYPE_ENUM) {
+		left = TYPE_I32;
+	}
+	if (right == TYPE_ENUM) {
+		right = TYPE_I32;
+	}
 
 	if (left == TYPE_F64 || right == TYPE_F64) {
 		return TYPE_F64;

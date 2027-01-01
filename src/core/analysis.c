@@ -523,7 +523,8 @@ void analyze_program(struct ASTNode *program) {
         return;
     }
     for (i = 0; i < program->program.function_count; i++) {
-        if (program->program.functions[i]->type == NODE_STRUCT_DECL) {
+        if (program->program.functions[i]->type == NODE_STRUCT_DECL ||
+            program->program.functions[i]->type == NODE_ENUM_DECL) {
             continue;
         }
         analyze_function(program->program.functions[i]);

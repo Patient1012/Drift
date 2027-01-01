@@ -50,6 +50,13 @@ static int in_loop;
 
 /* Integer results live in eax; float results live in xmm0. */
 static void emit_x86_convert(Type from, Type to) {
+    /* C enums are int-compatible for arithmetic and conversions. */
+    if (from == TYPE_ENUM) {
+        from = TYPE_I32;
+    }
+    if (to == TYPE_ENUM) {
+        to = TYPE_I32;
+    }
     if (from == to) {
         return;
     }
@@ -206,6 +213,16 @@ static void emit_x86_float_compare(DriftTokenType op, Type float_type) {
     emit("    movzx   eax, al");
 }
 
+/* Materialise an integer constant (literal or enumerator) and convert. */
+static void emit_x86_int_constant(int value, Type wanted) {
+    if (wanted == TYPE_I64) {
+        emit("    mov     rax, %d", value);
+    } else {
+        emit("    mov     eax, %d", value);
+        emit_x86_convert(TYPE_I32, wanted);
+    }
+}
+
 /*
  * Generate an expression, leaving the result in eax for integer types or
  * xmm0 for f64. `wanted` lets literals and integer variables adapt to a
@@ -214,12 +231,7 @@ static void emit_x86_float_compare(DriftTokenType op, Type float_type) {
 static void generate_x86_expression(struct ASTNode *node, Type wanted) {
     switch (node->type) {
     case NODE_NUMBER:
-        if (wanted == TYPE_I64) {
-            emit("    mov     rax, %d", node->number.value);
-        } else {
-            emit("    mov     eax, %d", node->number.value);
-            emit_x86_convert(TYPE_I32, wanted);
-        }
+        emit_x86_int_constant(node->number.value, wanted);
         break;
 
     case NODE_STRING: {
@@ -247,7 +259,12 @@ static void generate_x86_expression(struct ASTNode *node, Type wanted) {
 
     case NODE_IDENTIFIER: {
         struct Local *local = find_local(node->identifier.name);
+        int enum_value;
         if (!local) {
+            if (find_enum_constant(node->identifier.name, &enum_value)) {
+                emit_x86_int_constant(enum_value, wanted);
+                break;
+            }
             error_at(node->line, "undefined variable '%s'",
                      node->identifier.name);
         }
@@ -1370,7 +1387,9 @@ void generate_x86_program(struct ASTNode *program) {
 
     for (i = 0; i < program->program.function_count; i++) {
         struct ASTNode *function = program->program.functions[i];
-        if (function->type == NODE_STRUCT_DECL || !function->function.body) {
+        if (function->type == NODE_STRUCT_DECL ||
+            function->type == NODE_ENUM_DECL ||
+            !function->function.body) {
             continue;
         }
         generate_x86_function(function);

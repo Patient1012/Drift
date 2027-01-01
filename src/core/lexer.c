@@ -269,6 +269,7 @@ void next_token(void) {
                 {"f32", TOK_F32}, {"f64", TOK_F64},
                 {"str", TOK_STR}, {"char", TOK_CHAR}, {"bool", TOK_BOOL},
                 {"const", TOK_CONST}, {"struct", TOK_STRUCT},
+                {"enum", TOK_ENUM},
                 {"if", TOK_IF}, {"else", TOK_ELSE},
                 {"while", TOK_WHILE}, {"for", TOK_FOR},
                 {"break", TOK_BREAK}, {"continue", TOK_CONTINUE},
@@ -364,6 +365,7 @@ const char *token_type_name(DriftTokenType type) {
     case TOK_BOOL:   return "bool";
     case TOK_CONST:  return "const";
     case TOK_STRUCT: return "struct";
+    case TOK_ENUM:   return "enum";
     case TOK_TRUE:   return "true";
     case TOK_FALSE:  return "false";
     case TOK_IF:     return "if";
