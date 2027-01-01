@@ -86,6 +86,7 @@ Develop a complete module and compilation system.
 Complete the planned language features and improve consistency.
 
 - [ ] Finalise language syntax
+- [ ] Unsigned integer types
 - [ ] Finalise operator behaviour
 - [ ] Finalise type system rules
 - [ ] Complete function functionality
