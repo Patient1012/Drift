@@ -124,3 +124,13 @@ unless you intend to commit the change.
 
 `.github/workflows/ci.yml`: Linux, macOS, Windows; configure/build/test with
 CMake + ctest on push, PR, and dispatch.
+
+## Versioning
+
+See `version.md`. Pre-`1.0.0` the roadmap is a checklist of planned features;
+after `1.0.0`, Drift follows Semantic Versioning (minor/patch releases stay
+backwards compatible). Development principles: predictable behaviour, explicit
+memory management, strong compile-time diagnostics, minimal unnecessary
+complexity, reliable documented stdlib, long-term backwards compatibility after
+`1.0.0`. These principles constrain what changes are acceptable — do not add
+hidden control flow, implicit semantics, or breaking changes before 1.0.0.
