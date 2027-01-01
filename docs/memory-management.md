@@ -58,7 +58,9 @@ representation milestone. See `runtime.md` for the runtime ABI.
 
 ## Limitations
 
-- Scalar heap allocations only (`T!`); heap arrays/structs not implemented.
+- Fixed-size stack arrays (`T[N]`) are implemented for declaration, initializer
+  lists, and element read/write; heap arrays are not — scalar heap allocations
+  only (`T!`); heap arrays/structs not implemented.
 - No full borrow/lifetime checker for aliasing; checks are direct/provable cases.
 - Pointer arithmetic is parsed/codegen-limited; not fully validated.
 - Analysis is intra-procedural and conservative.

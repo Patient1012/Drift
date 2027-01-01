@@ -167,14 +167,22 @@ struct Local *find_local(const char *name) {
  * to 8 bytes. The total frame is aligned to 16 bytes later.
  */
 struct Local *add_local(const char *name, Type type) {
-	return add_local_desc(name, type, 0, 0, 0);
+	return add_local_desc(name, type, 0, 0, 0, 0);
 }
 
 struct Local *add_local_desc(const char *name, Type type, int pointer_depth,
-                             int is_heap, int struct_index) {
+                             int is_heap, int struct_index, int array_length) {
 	int size;
+	int element_size = 0;
 
-	if (pointer_depth > 0) {
+	if (array_length > 0) {
+		element_size = type_element_size(type, pointer_depth, struct_index);
+		size = array_length * element_size;
+		if (size > MAX_ARRAY_BYTES) {
+			error("array '%s' exceeds maximum size of %d bytes",
+			      name, MAX_ARRAY_BYTES);
+		}
+	} else if (pointer_depth > 0) {
 		size = 8;
 	} else if (type == TYPE_STRUCT) {
 		if (struct_index < 0 || struct_index >= MAX_STRUCTS) {
@@ -192,16 +200,55 @@ struct Local *add_local_desc(const char *name, Type type, int pointer_depth,
 		grow_locals();
 	}
 
-	frame_size = (frame_size + size - 1) & ~(size - 1);
+	/* Align array bases to 8 bytes so every element type is suitably placed. */
+	if (array_length > 0) {
+		frame_size = (frame_size + 7) & ~7;
+	} else {
+		frame_size = (frame_size + size - 1) & ~(size - 1);
+	}
 	frame_size += size;
 	strcpy(locals[local_count].name, name);
 	locals[local_count].type = type;
 	locals[local_count].pointer_depth = pointer_depth;
 	locals[local_count].is_heap = is_heap;
 	locals[local_count].struct_index = struct_index;
+	locals[local_count].array_length = array_length;
+	locals[local_count].element_size = element_size;
 	locals[local_count].offset = frame_size;
 	local_count++;
 	return &locals[local_count - 1];
+}
+
+/*
+ * Resolve a subscript expression against the local symbol table. Reports a
+ * compile-time diagnostic for undefined/non-array bases and for constant
+ * indices outside [0, array_length). Sets *const_index_out to the constant
+ * index, or -1 when the index is only known at runtime.
+ */
+struct Local *resolve_array_index(const char *name, struct ASTNode *index,
+                                  int line, int *const_index_out) {
+	struct Local *local = find_local(name);
+	int value;
+
+	if (!local) {
+		error_at(line, "undefined variable '%s'", name);
+	}
+	if (local->array_length <= 0) {
+		error_at(line, "variable '%s' is not an array", name);
+	}
+
+	if (index && eval_int_const_expr(index, &value)) {
+		if (value < 0 || value >= local->array_length) {
+			error_at(line,
+			         "array index %d out of bounds for '%s' of length %d",
+			         value, name, local->array_length);
+		}
+		*const_index_out = value;
+	}
+	else {
+		*const_index_out = -1;
+	}
+	return local;
 }
 
 /*
@@ -365,6 +412,16 @@ Type infer_type(struct ASTNode *node) {
 		}
 		return TYPE_I32;
 	}
+	case NODE_INDEX: {
+		if (node->index.base &&
+		    node->index.base->type == NODE_IDENTIFIER) {
+			local = find_local(node->index.base->identifier.name);
+			if (local) {
+				return local->type;
+			}
+		}
+		return TYPE_I32;
+	}
 	case NODE_STRUCT_ACCESS: {
 		/* Resolve the field type from the object's struct definition. */
 		if (node->struct_access.object &&
@@ -451,7 +508,8 @@ void scan_locals(struct ASTNode *node) {
 
 	if (node->type == NODE_VAR_DECL) {
 		add_local_desc(node->var_decl.name, node->var_decl.type, node->var_decl.pointer_depth,
-					   node->var_decl.is_heap, node->var_decl.struct_index);
+					   node->var_decl.is_heap, node->var_decl.struct_index,
+					   node->var_decl.array_length);
 	}
 	else if (node->type == NODE_IF) {
 		scan_locals(node->if_statement.then_body);
@@ -498,7 +556,7 @@ int prepare_frame(struct ASTNode *function) {
 	for (i = 0; i < function->function.parameter_count; i++) {
 		add_local_desc(function->function.parameters[i], function->function.parameter_types[i],
 					   function->function.parameter_pointer_depths[i],
-					   function->function.parameter_is_heap[i], 0);
+					   function->function.parameter_is_heap[i], 0, 0);
 	}
 
 	scan_locals(function->function.body);
@@ -510,7 +568,7 @@ int prepare_frame(struct ASTNode *function) {
 	for (i = 0; i < function->function.parameter_count; i++) {
 		add_local_desc(function->function.parameters[i], function->function.parameter_types[i],
 					   function->function.parameter_pointer_depths[i],
-					   function->function.parameter_is_heap[i], 0);
+					   function->function.parameter_is_heap[i], 0, 0);
 	}
 
 	return aligned_size;

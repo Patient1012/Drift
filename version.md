@@ -27,7 +27,7 @@ Expand the language's type system and core functionality.
 - [x] Type checking and inference rules
 - [x] Structs
 - [x] Enums
-- [ ] Arrays
+- [x] Arrays
 - [ ] Optional types
 - [x] Pointer types
 - [x] Address-of and dereference operators

@@ -42,8 +42,10 @@
 #define INITIAL_FUNCTION_CAPACITY 16
 #define INITIAL_PARAMETER_CAPACITY 8
 #define INITIAL_ARGUMENT_CAPACITY 8
+#define INITIAL_ARRAY_INIT_CAPACITY 8
 #define INITIAL_STATEMENT_CAPACITY 16
 #define INITIAL_LOCAL_CAPACITY 16
+#define MAX_ARRAY_BYTES 65536
 
 /* ================================================================
  * TOKENS
@@ -134,6 +136,8 @@ typedef enum {
     TOK_QUESTION,/* ? */
     TOK_COLON,   /* : */
     TOK_BANG,    /* ! heap allocation marker (type suffix) */
+    TOK_LBRACKET,/* [ array length / index */
+    TOK_RBRACKET,/* ] */
 
     TOK_EOF
 } DriftTokenType;
@@ -180,6 +184,8 @@ extern void restore_lexer(LexerState state);
  * is performed at 32 bits. f32 is IEEE binary32 in a 4-byte slot and f64 is
  * IEEE binary64 in an 8-byte slot.
  */
+struct ASTNode;
+
 typedef enum {
     TYPE_VOID,
     TYPE_I8,
@@ -204,6 +210,7 @@ typedef struct {
     int is_heap;
     int struct_index; /* index into struct_defs when base == TYPE_STRUCT */
     int enum_index;   /* index into enum_defs when base == TYPE_ENUM */
+    int array_length; /* 0 for scalars, >0 for T[N] arrays of the described element type */
 } TypeSpec;
 
 #define MAX_STRUCTS 32
@@ -276,7 +283,9 @@ extern int is_float_type(Type type);
 extern int is_pointer_like(int pointer_depth, int is_heap);
 extern int type_size(Type type);
 extern int type_desc_size(Type type, int pointer_depth);
+extern int type_element_size(Type type, int pointer_depth, int struct_index);
 extern const char *type_name(Type type);
+extern int eval_int_const_expr(struct ASTNode *node, int *value_out);
 
 
 /*
@@ -330,6 +339,9 @@ typedef enum {
     NODE_STRUCT_ACCESS,         /* expr.field */
     NODE_STRUCT_TYPE,           /* struct Name used as a type */
     NODE_ENUM_DECL,             /* enum Name { ... }; (top-level declaration) */
+    NODE_ARRAY_INIT,            /* { expr, expr, ... } array initializer */
+    NODE_INDEX,                 /* array[index] expression */
+    NODE_INDEX_ASSIGN,          /* array[index] = expr; (or compound assignment) */
 } NodeType;
 
 struct ASTNode;
@@ -426,6 +438,7 @@ struct ASTNode {
             int is_const; /* compile-time constant: cannot be reassigned */
             int struct_index; /* index into struct_defs when type == TYPE_STRUCT */
             int enum_index;   /* index into enum_defs when type == TYPE_ENUM */
+            int array_length; /* 0 for scalars, >0 for fixed-size stack arrays */
             struct ASTNode *initializer;
         } var_decl;
 
@@ -540,6 +553,27 @@ struct ASTNode {
             char name[MAX_NAME];
             int enum_index;    /* index into enum_defs */
         } enum_decl;
+
+        /* NODE_ARRAY_INIT: { expr, expr, ... } */
+        struct {
+            struct ASTNode **elements;
+            int count;
+            int capacity;
+        } array_init;
+
+        /* NODE_INDEX: base[index] */
+        struct {
+            struct ASTNode *base;
+            struct ASTNode *index;
+        } index;
+
+        /* NODE_INDEX_ASSIGN: name[index] op= expression; */
+        struct {
+            char name[MAX_NAME];
+            struct ASTNode *index;
+            DriftTokenType op;
+            struct ASTNode *expression;
+        } index_assign;
     };
 };
 
@@ -632,6 +666,8 @@ typedef struct Local {
     int pointer_depth; /* 0 = scalar, 1 = T*, 2 = T** ... */
     int is_heap;       /* 1 if declared with ! (owning heap allocation) */
     int struct_index;  /* index into struct_defs when type == TYPE_STRUCT */
+    int array_length;  /* 0 for scalars, >0 for fixed-size stack arrays */
+    int element_size;  /* byte stride of one array element (valid when array_length > 0) */
     int offset;
 } Local;
 
@@ -729,7 +765,9 @@ extern Local *find_local(const char *name);
  */
 extern Local *add_local(const char *name, Type type);
 extern Local *add_local_desc(const char *name, Type type, int pointer_depth, int is_heap,
-                             int struct_index);
+                             int struct_index, int array_length);
+extern struct Local *resolve_array_index(const char *name, struct ASTNode *index,
+                                         int line, int *const_index_out);
 
 /* Find a function declaration so its signature can be used at call sites. */
 extern struct ASTNode *find_function(const char *name);

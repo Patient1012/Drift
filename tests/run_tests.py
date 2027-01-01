@@ -18,6 +18,7 @@ if tests_dir not in sys.path:
     sys.path.insert(0, tests_dir)
 
 import helpers
+import test_arrays
 import test_drift
 import test_enums
 import test_memory
@@ -33,6 +34,7 @@ def main():
 
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
+    suite.addTests(loader.loadTestsFromTestCase(test_arrays.ArrayTests))
     suite.addTests(loader.loadTestsFromTestCase(test_drift.DriftTests))
     suite.addTests(loader.loadTestsFromTestCase(test_enums.EnumTests))
     suite.addTests(loader.loadTestsFromTestCase(test_memory.MemoryManagementTests))

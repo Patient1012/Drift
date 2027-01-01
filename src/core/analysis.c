@@ -23,6 +23,7 @@ typedef struct {
     int pointer_depth;
     int is_heap;
     int is_const;
+    int array_length;
     int is_param;
     OwnerState state;
     int decl_line;
@@ -233,6 +234,15 @@ static void analyze_expr(Analyzer *a, struct ASTNode *node) {
     case NODE_DEREF:
         analyze_expr(a, node->unary.operand);
         break;
+    case NODE_ARRAY_INIT:
+        for (i = 0; i < node->array_init.count; i++) {
+            analyze_expr(a, node->array_init.elements[i]);
+        }
+        break;
+    case NODE_INDEX:
+        analyze_expr(a, node->index.base);
+        analyze_expr(a, node->index.index);
+        break;
     case NODE_CALL:
         if (is_move_call(node)) {
             analyze_move_call(a, node);
@@ -295,6 +305,9 @@ static void analyze_stmt(Analyzer *a, struct ASTNode *node) {
         VarState *v = declare_var(a, node->var_decl.name, node->var_decl.type,
                                   node->var_decl.pointer_depth, node->var_decl.is_heap,
                                   node->line, 0, node->var_decl.is_const);
+        if (node->var_decl.array_length > 0) {
+            v->array_length = node->var_decl.array_length;
+        }
         if (node->var_decl.initializer) {
             struct ASTNode *init = node->var_decl.initializer;
             const char *local_name = NULL;
@@ -383,6 +396,38 @@ static void analyze_stmt(Analyzer *a, struct ASTNode *node) {
         analyze_expr(a, node->deref_assign.target);
         analyze_expr(a, node->deref_assign.expression);
         break;
+    case NODE_INDEX_ASSIGN: {
+        VarState *v = lookup(a, node->index_assign.name);
+        struct ASTNode *expr = node->index_assign.expression;
+        if (v && v->array_length <= 0) {
+            error_at(node->line, "variable '%s' is not an array",
+                     node->index_assign.name);
+        }
+        if (v && v->is_const) {
+            error_at(node->line, "cannot assign to const array '%s'",
+                     node->index_assign.name);
+        }
+        if (v && v->is_heap) {
+            check_use(a, node, v->name);
+        }
+        analyze_expr(a, node->index_assign.index);
+        if (expr && expr->type == NODE_IDENTIFIER) {
+            VarState *src = lookup(a, expr->identifier.name);
+            if (src && src->is_heap) {
+                if (src->state == STATE_MOVED) {
+                    error_at(node->line, "use of moved value '%s'", src->name);
+                }
+                if (src->state == STATE_FREED) {
+                    error_at(node->line, "use after free of '%s'", src->name);
+                }
+                error_at(node->line,
+                         "cannot implicitly copy heap-owned value '%s'; use move(%s)",
+                         src->name, src->name);
+            }
+        }
+        analyze_expr(a, expr);
+        break;
+    }
     case NODE_RETURN: {
         const char *local_name = NULL;
         if (node->return_statement.expression) {

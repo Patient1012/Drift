@@ -30,6 +30,13 @@
 #include "drift.h"
 #include <string.h>
 
+/* Forward declarations for helpers shared across parse_type_spec and parsing. */
+struct ASTNode *parse_expression(void);
+static int parse_array_suffix(void);
+static struct ASTNode *parse_array_initializer(int length, int line);
+static struct ASTNode *parse_index_assignment_tail(const char *name, int line);
+static void *grow_array(void *ptr, int *cap, size_t elem_size);
+
 /* ================================================================
  * ERRORS AND MEMORY (definitions)
  * ================================================================ */
@@ -305,6 +312,40 @@ int type_desc_size(Type type, int pointer_depth) {
     return type_size(type);
 }
 
+/* Packed byte size of one array element. Scalars keep their narrow widths
+ * here, unlike scalar locals which use 4-byte slots for simplicity. */
+int type_element_size(Type type, int pointer_depth, int struct_index) {
+    (void)struct_index;
+    if (pointer_depth > 0) {
+        return 8;
+    }
+    switch (type) {
+    case TYPE_I8:
+    case TYPE_UI8:
+    case TYPE_CHAR:
+    case TYPE_BOOL:
+        return 1;
+    case TYPE_I16:
+    case TYPE_UI16:
+        return 2;
+    case TYPE_I32:
+    case TYPE_UI32:
+    case TYPE_F32:
+    case TYPE_ENUM:
+        return 4;
+    case TYPE_I64:
+    case TYPE_F64:
+    case TYPE_STR:
+        return 8;
+    case TYPE_STRUCT:
+        error("struct arrays are not supported");
+        return 0;
+    default:
+        error("invalid array element type");
+        return 0;
+    }
+}
+
 int is_pointer_like(int pointer_depth, int is_heap) {
     (void)is_heap;
     return pointer_depth > 0;
@@ -361,11 +402,131 @@ Type parse_type(void) {
     return spec.base;
 }
 
+/*
+ * Evaluate an integer constant expression (literals, enum constants, and
+ * + - * /). Returns 1 when constant and sets *value_out; returns 0 when the
+ * expression depends on a runtime value. Division by zero is always an error.
+ */
+static int eval_int_expr(struct ASTNode *node, int *value_out) {
+    int left, right;
+
+    if (!node) {
+        return 0;
+    }
+    switch (node->type) {
+    case NODE_NUMBER:
+        *value_out = node->number.value;
+        return 1;
+    case NODE_IDENTIFIER:
+        return find_enum_constant(node->identifier.name, value_out);
+    case NODE_BINARY:
+        if (!eval_int_expr(node->binary.left, &left)) {
+            return 0;
+        }
+        if (!eval_int_expr(node->binary.right, &right)) {
+            return 0;
+        }
+        switch (node->binary.op) {
+        case TOK_PLUS:  *value_out = left + right; return 1;
+        case TOK_MINUS: *value_out = left - right; return 1;
+        case TOK_STAR:  *value_out = left * right; return 1;
+        case TOK_SLASH:
+            if (right == 0) {
+                error_at(node->line, "division by zero in constant expression");
+            }
+            *value_out = left / right;
+            return 1;
+        default:
+            return 0;
+        }
+    default:
+        return 0;
+    }
+}
+
+int eval_int_const_expr(struct ASTNode *node, int *value_out) {
+    return eval_int_expr(node, value_out);
+}
+
+/* Parse the optional [CONSTANT] suffix on a type. Returns 0 when absent. */
+static int parse_array_suffix(void) {
+    struct ASTNode *size_node;
+    int length;
+
+    if (token.type != TOK_LBRACKET) {
+        return 0;
+    }
+    next_token();
+    size_node = parse_expression();
+    expect(TOK_RBRACKET);
+    if (!eval_int_const_expr(size_node, &length)) {
+        error_at(size_node->line, "array size must be a constant expression");
+    }
+    if (length <= 0) {
+        error_at(size_node->line, "array size must be positive");
+    }
+    if (token.type == TOK_LBRACKET) {
+        error("multi-dimensional arrays are not supported");
+    }
+    return length;
+}
+
+/* Parse { expr, expr, ... } into a NODE_ARRAY_INIT. */
+static struct ASTNode *parse_array_initializer(int length, int line) {
+    struct ASTNode *node = new_node(NODE_ARRAY_INIT);
+    node->line = line;
+    expect(TOK_LBRACE);
+    if (token.type != TOK_RBRACE) {
+        for (;;) {
+            if (node->array_init.count >= length) {
+                error_at(line, "too many initializers for array of length %d", length);
+            }
+            if (node->array_init.count >= node->array_init.capacity) {
+                node->array_init.elements = (struct ASTNode **)grow_array(
+                    node->array_init.elements, &node->array_init.capacity,
+                    sizeof(struct ASTNode *));
+            }
+            node->array_init.elements[node->array_init.count++] = parse_expression();
+            if (token.type == TOK_COMMA) {
+                next_token();
+                if (token.type == TOK_RBRACE) {
+                    break; /* allow a trailing comma */
+                }
+            }
+            else {
+                break;
+            }
+        }
+    }
+    expect(TOK_RBRACE);
+    return node;
+}
+
+/* Parse `[index] op= expr` following an identifier. */
+static struct ASTNode *parse_index_assignment_tail(const char *name, int line) {
+    struct ASTNode *node = new_node(NODE_INDEX_ASSIGN);
+    node->line = line;
+    strcpy(node->index_assign.name, name);
+    next_token(); /* '[' */
+    node->index_assign.index = parse_expression();
+    expect(TOK_RBRACKET);
+    if (token.type != TOK_ASSIGN && !is_compound_assign_op(token.type)) {
+        error("expected assignment operator after array index");
+    }
+    node->index_assign.op = token.type;
+    next_token();
+    node->index_assign.expression = parse_expression();
+    return node;
+}
+
 TypeSpec parse_type_spec(void) {
     TypeSpec spec;
     spec.base = TYPE_I32;
     spec.pointer_depth = 0;
     spec.is_heap = 0;
+    spec.struct_index = 0;
+    spec.enum_index = 0;
+    spec.array_length = 0;
 
     switch (token.type) {
     case TOK_I8:   spec.base = TYPE_I8; break;
@@ -428,6 +589,14 @@ TypeSpec parse_type_spec(void) {
         next_token();
     }
 
+    /* Fixed-size stack array suffix: i32[4] */
+    if (token.type == TOK_LBRACKET) {
+        spec.array_length = parse_array_suffix();
+        if (spec.is_heap || token.type == TOK_BANG) {
+            error("heap arrays are not supported");
+        }
+    }
+
     return spec;
 }
 
@@ -472,6 +641,12 @@ struct ASTNode *new_node(NodeType type) {
             INITIAL_ARGUMENT_CAPACITY * sizeof(struct ASTNode *));
         node->call.argument_count = 0;
         node->call.argument_capacity = INITIAL_ARGUMENT_CAPACITY;
+        break;
+    case NODE_ARRAY_INIT:
+        node->array_init.elements = (struct ASTNode **)allocate(
+            INITIAL_ARRAY_INIT_CAPACITY * sizeof(struct ASTNode *));
+        node->array_init.count = 0;
+        node->array_init.capacity = INITIAL_ARRAY_INIT_CAPACITY;
         break;
     case NODE_PROGRAM:
         node->program.functions = (struct ASTNode **)allocate(
@@ -561,6 +736,7 @@ struct ASTNode *parse_primary(void) {
      */
     if (token.type == TOK_IDENT) {
         char first[MAX_NAME];
+        int ident_line = token.line;
         strcpy(first, token.name);
         next_token();
 
@@ -655,9 +831,24 @@ struct ASTNode *parse_primary(void) {
             return node;
         }
 
-        /* No '.' or '(' followed the name, so this is a variable read. */
+        /* Subscript: name[index] */
+        if (token.type == TOK_LBRACKET) {
+            struct ASTNode *node = new_node(NODE_INDEX);
+            struct ASTNode *base = new_node(NODE_IDENTIFIER);
+            node->line = ident_line;
+            strcpy(base->identifier.name, first);
+            base->line = ident_line;
+            node->index.base = base;
+            next_token(); /* '[' */
+            node->index.index = parse_expression();
+            expect(TOK_RBRACKET);
+            return node;
+        }
+
+        /* No '.', '(', or '[' followed the name, so this is a variable read. */
         {
             struct ASTNode *node = new_node(NODE_IDENTIFIER);
+            node->line = ident_line;
             strcpy(node->identifier.name, first);
             return node;
         }
@@ -940,6 +1131,9 @@ struct ASTNode *parse_statement(void) {
         /* Initializer: declare the loop counter. */
         if (is_type_token(token.type)) {
             TypeSpec spec = parse_type_spec();
+            if (spec.array_length > 0) {
+                error("array declarations are not allowed in 'for' initializer");
+            }
             if (token.type != TOK_IDENT) {
                 error("expected a variable name after type");
             }
@@ -1063,24 +1257,60 @@ struct ASTNode *parse_statement(void) {
     if (is_type_token(token.type)) {
         struct ASTNode *node;
         TypeSpec spec = parse_type_spec();
+        int decl_line = current_line;
 
         node = new_node(NODE_VAR_DECL);
+        node->line = decl_line;
         node->var_decl.type = spec.base;
         node->var_decl.pointer_depth = spec.pointer_depth;
         node->var_decl.is_heap = spec.is_heap;
         node->var_decl.is_const = is_const;
         node->var_decl.struct_index = spec.struct_index;
         node->var_decl.enum_index = spec.enum_index;
+        node->var_decl.array_length = spec.array_length;
         if (token.type != TOK_IDENT) {
             error("expected a variable name after '%s'", type_name(spec.base));
         }
         strcpy(node->var_decl.name, token.name);
         next_token();
 
+        /* Also accept the post-identifier array suffix: i32 a[3]; */
+        if (token.type == TOK_LBRACKET) {
+            if (spec.array_length > 0) {
+                error("multi-dimensional arrays are not supported");
+            }
+            spec.array_length = parse_array_suffix();
+            if (spec.is_heap) {
+                error("heap arrays are not supported");
+            }
+            node->var_decl.array_length = spec.array_length;
+        }
+
         node->var_decl.initializer = NULL;
         if (token.type == TOK_ASSIGN) {
             next_token();
-            node->var_decl.initializer = parse_expression();
+            if (spec.array_length > 0) {
+                if (token.type != TOK_LBRACE) {
+                    error_at(decl_line,
+                             "array '%s' requires an initializer list",
+                             node->var_decl.name);
+                }
+                node->var_decl.initializer =
+                    parse_array_initializer(spec.array_length, decl_line);
+            }
+            else {
+                node->var_decl.initializer = parse_expression();
+            }
+        }
+
+        if (spec.array_length > 0) {
+            long long bytes = (long long)spec.array_length *
+                type_element_size(spec.base, spec.pointer_depth,
+                                  spec.struct_index);
+            if (bytes > MAX_ARRAY_BYTES) {
+                error_at(decl_line, "array '%s' exceeds maximum size of %d bytes",
+                         node->var_decl.name, MAX_ARRAY_BYTES);
+            }
         }
 
         expect(TOK_SEMI);
@@ -1119,9 +1349,17 @@ struct ASTNode *parse_statement(void) {
     if (token.type == TOK_IDENT) {
         LexerState saved = save_lexer();
         char name[MAX_NAME];
+        int stmt_line = token.line;
 
         strcpy(name, token.name);
         next_token();
+
+        /* Array element assignment: name[index] op= expr; */
+        if (token.type == TOK_LBRACKET) {
+            struct ASTNode *node = parse_index_assignment_tail(name, stmt_line);
+            expect(TOK_SEMI);
+            return node;
+        }
 
         if (token.type == TOK_ASSIGN || is_compound_assign_op(token.type)) {
             DriftTokenType assign_op = token.type;
@@ -1276,6 +1514,9 @@ struct ASTNode *parse_function(void) {
         node->function.return_is_heap = 0;
     } else {
         ret = parse_type_spec();
+        if (ret.array_length > 0) {
+            error("array types are not supported as function return types");
+        }
         node->function.return_type = ret.base;
         node->function.return_pointer_depth = ret.pointer_depth;
         node->function.return_is_heap = ret.is_heap;
@@ -1318,6 +1559,9 @@ struct ASTNode *parse_function(void) {
                 grow_parameters(node);
             }
             pspec = parse_type_spec();
+            if (pspec.array_length > 0) {
+                error("array types are not supported as function parameters");
+            }
             node->function.parameter_types[node->function.parameter_count] = pspec.base;
             node->function.parameter_pointer_depths[node->function.parameter_count] = pspec.pointer_depth;
             node->function.parameter_is_heap[node->function.parameter_count] = pspec.is_heap;
@@ -1409,6 +1653,9 @@ struct ASTNode *parse_struct_decl(void) {
             }
 
             fspec = parse_type_spec();
+            if (fspec.array_length > 0) {
+                error("array fields are not supported in structs");
+            }
             if (token.type != TOK_IDENT) {
                 error("expected field name after type in struct '%s'", name);
             }

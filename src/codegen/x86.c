@@ -213,6 +213,168 @@ static void emit_x86_float_compare(DriftTokenType op, Type float_type) {
     emit("    movzx   eax, al");
 }
 
+/*
+ * Compute the address of array[index] into rdx (or another register when
+ * requested). Constant indices are folded into the displacement; dynamic
+ * indices are scaled by the packed element size at runtime.
+ */
+static struct Local *emit_x86_element_address(const char *name,
+                                              struct ASTNode *index,
+                                              int line, const char *addr_reg,
+                                              int *const_index_out) {
+    struct Local *local = resolve_array_index(name, index, line, const_index_out);
+    int size = local->element_size;
+
+    if (*const_index_out >= 0) {
+        int byte_offset = (*const_index_out) * size;
+        emit("    lea     rdx, [rbp-%d]", local->offset - byte_offset);
+    } else {
+        generate_x86_expression(index, TYPE_I32);
+        emit("    movsxd  rax, eax");
+        if (size > 1 && (size & (size - 1)) == 0) {
+            int shift = 0;
+            while ((1 << shift) < size) {
+                shift++;
+            }
+            emit("    shl     rax, %d", shift);
+        } else if (size > 1) {
+            emit("    mov     rcx, %d", size);
+            emit("    imul    rax, rcx");
+        }
+        emit("    lea     rdx, [rbp-%d]", local->offset);
+        emit("    add     rdx, rax");
+    }
+    if (strcmp(addr_reg, "rdx") != 0) {
+        emit("    mov     %s, rdx", addr_reg);
+    }
+    return local;
+}
+
+/* Load one array element from [rdx] into eax/rax or xmm0. */
+static void emit_x86_load_element(Type type, int pointer_depth) {
+    if (pointer_depth > 0) {
+        emit("    mov     rax, QWORD PTR [rdx]");
+        return;
+    }
+    switch (type) {
+    case TYPE_F64:
+        emit("    movsd   xmm0, QWORD PTR [rdx]");
+        break;
+    case TYPE_F32:
+        emit("    movss   xmm0, DWORD PTR [rdx]");
+        break;
+    case TYPE_I16:
+        emit("    movsx   eax, WORD PTR [rdx]");
+        break;
+    case TYPE_UI16:
+        emit("    movzx   eax, WORD PTR [rdx]");
+        break;
+    case TYPE_I8:
+    case TYPE_CHAR:
+        emit("    movsx   eax, BYTE PTR [rdx]");
+        break;
+    case TYPE_UI8:
+    case TYPE_BOOL:
+        emit("    movzx   eax, BYTE PTR [rdx]");
+        break;
+    case TYPE_I64:
+    case TYPE_STR:
+        emit("    mov     rax, QWORD PTR [rdx]");
+        break;
+    default:
+        emit("    mov     eax, DWORD PTR [rdx]");
+        break;
+    }
+}
+
+/* Store one array element from eax/rax or xmm0 into [rdx]. */
+static void emit_x86_store_element(Type type, int pointer_depth) {
+    if (pointer_depth > 0) {
+        emit("    mov     QWORD PTR [rdx], rax");
+        return;
+    }
+    switch (type) {
+    case TYPE_F64:
+        emit("    movsd   QWORD PTR [rdx], xmm0");
+        break;
+    case TYPE_F32:
+        emit("    movss   DWORD PTR [rdx], xmm0");
+        break;
+    case TYPE_I8:
+    case TYPE_UI8:
+    case TYPE_CHAR:
+    case TYPE_BOOL:
+        emit("    mov     BYTE PTR [rdx], al");
+        break;
+    case TYPE_I16:
+    case TYPE_UI16:
+        emit("    mov     WORD PTR [rdx], ax");
+        break;
+    case TYPE_I64:
+    case TYPE_STR:
+        emit("    mov     QWORD PTR [rdx], rax");
+        break;
+    default:
+        emit("    mov     DWORD PTR [rdx], eax");
+        break;
+    }
+}
+
+/* Zero-initialise the whole array (omitted initializers stay zero). */
+static void emit_x86_zero_array(struct Local *local) {
+    int label_start = new_label();
+    int label_end = new_label();
+    int size = local->array_length * local->element_size;
+
+    emit("    lea     rdx, [rbp-%d]", local->offset);
+    emit("    xor     ecx, ecx");
+    emit(".L%d:", label_start);
+    emit("    cmp     ecx, %d", size);
+    emit("    jae     .L%d", label_end);
+    emit("    mov     BYTE PTR [rdx + rcx], 0");
+    emit("    inc     ecx");
+    emit("    jmp     .L%d", label_start);
+    emit(".L%d:", label_end);
+}
+
+static void emit_x86_array_initializer(struct Local *local,
+                                       struct ASTNode *init) {
+    int i;
+    emit_x86_zero_array(local);
+    for (i = 0; i < init->array_init.count; i++) {
+        int addr_offset = local->offset - i * local->element_size;
+        int is_float = local->pointer_depth == 0 && is_float_type(local->type);
+
+        generate_x86_expression(init->array_init.elements[i], local->type);
+        if (is_float) {
+            emit("    sub     rsp, 8");
+            if (local->type == TYPE_F32) {
+                emit("    movss   DWORD PTR [rsp], xmm0");
+            }
+            else {
+                emit("    movsd   QWORD PTR [rsp], xmm0");
+            }
+        }
+        else {
+            emit("    push    rax");
+        }
+        emit("    lea     rdx, [rbp-%d]", addr_offset);
+        if (is_float) {
+            if (local->type == TYPE_F32) {
+                emit("    movss   xmm0, DWORD PTR [rsp]");
+            }
+            else {
+                emit("    movsd   xmm0, QWORD PTR [rsp]");
+            }
+            emit("    add     rsp, 8");
+        }
+        else {
+            emit("    pop     rax");
+        }
+        emit_x86_store_element(local->type, local->pointer_depth);
+    }
+}
+
 /* Materialise an integer constant (literal or enumerator) and convert. */
 static void emit_x86_int_constant(int value, Type wanted) {
     if (wanted == TYPE_I64) {
@@ -356,8 +518,25 @@ static void generate_x86_expression(struct ASTNode *node, Type wanted) {
         break;
     }
 
+    case NODE_INDEX: {
+        struct ASTNode *base = node->index.base;
+        int const_index;
+        struct Local *local;
+        if (!base || base->type != NODE_IDENTIFIER) {
+            error_at(node->line, "array subscript requires a variable");
+        }
+        local = emit_x86_element_address(base->identifier.name,
+                                         node->index.index, node->line,
+                                         "rdx", &const_index);
+        emit_x86_load_element(local->type, local->pointer_depth);
+        if (local->pointer_depth == 0) {
+            emit_x86_convert(local->type, wanted);
+        }
+        break;
+    }
+
     case NODE_ADDR: {
-        /* address-of: only locals supported */
+        /* address-of: locals and array elements */
         if (node->unary.operand->type == NODE_IDENTIFIER) {
             struct Local *local = find_local(node->unary.operand->identifier.name);
             if (!local) {
@@ -365,6 +544,16 @@ static void generate_x86_expression(struct ASTNode *node, Type wanted) {
                          node->unary.operand->identifier.name);
             }
             emit("    lea     rax, [rbp-%d]", local->offset);
+        } else if (node->unary.operand->type == NODE_INDEX) {
+            struct ASTNode *index_node = node->unary.operand;
+            struct ASTNode *base = index_node->index.base;
+            int const_index;
+            if (!base || base->type != NODE_IDENTIFIER) {
+                error_at(node->line, "array subscript requires a variable");
+            }
+            emit_x86_element_address(base->identifier.name,
+                                     index_node->index.index, node->line,
+                                     "rax", &const_index);
         } else {
             error_at(node->line, "address-of requires a local variable");
         }
@@ -744,8 +933,21 @@ static void generate_x86_statement(struct ASTNode *node) {
                                              node->var_decl.type,
                                              node->var_decl.pointer_depth,
                                              node->var_decl.is_heap,
-                                             node->var_decl.struct_index);
-        if (local->is_heap && local->pointer_depth == 1) {
+                                             node->var_decl.struct_index,
+                                             node->var_decl.array_length);
+        if (local->array_length > 0) {
+            if (node->var_decl.initializer) {
+                if (node->var_decl.initializer->type != NODE_ARRAY_INIT) {
+                    error_at(node->line, "expected an initializer list for array '%s'",
+                             node->var_decl.name);
+                }
+                emit_x86_array_initializer(local, node->var_decl.initializer);
+            }
+            else {
+                emit_x86_zero_array(local);
+            }
+        }
+        else if (local->is_heap && local->pointer_depth == 1) {
             int init_is_pointer = 0;
             if (node->var_decl.initializer &&
                 node->var_decl.initializer->type == NODE_CALL &&
@@ -1136,6 +1338,130 @@ static void generate_x86_statement(struct ASTNode *node) {
         } else {
             emit("    mov     DWORD PTR [rax], ecx");
         }
+        break;
+    }
+
+    case NODE_INDEX_ASSIGN: {
+        int const_index;
+        struct Local *local = resolve_array_index(node->index_assign.name,
+                                                 node->index_assign.index,
+                                                 node->line, &const_index);
+        Type elem_type = local->type;
+        int is_compound = node->index_assign.op != TOK_ASSIGN;
+        int is_float = local->pointer_depth == 0 && is_float_type(elem_type);
+        int is_i64 = local->pointer_depth == 0 && elem_type == TYPE_I64;
+
+        if (is_compound) {
+            emit_x86_element_address(node->index_assign.name,
+                                     node->index_assign.index, node->line,
+                                     "rdx", &const_index);
+            emit_x86_load_element(elem_type, local->pointer_depth);
+            emit("    push    rdx");
+            if (is_float) {
+                emit("    sub     rsp, 8");
+                if (elem_type == TYPE_F32) {
+                    emit("    movss   DWORD PTR [rsp], xmm0");
+                }
+                else {
+                    emit("    movsd   QWORD PTR [rsp], xmm0");
+                }
+            }
+            else {
+                emit("    push    rax");
+            }
+            generate_x86_expression(node->index_assign.expression, elem_type);
+            if (is_float) {
+                if (elem_type == TYPE_F32) {
+                    emit("    movss   xmm1, xmm0");
+                    emit("    movss   xmm0, DWORD PTR [rsp]");
+                }
+                else {
+                    emit("    movsd   xmm1, xmm0");
+                    emit("    movsd   xmm0, QWORD PTR [rsp]");
+                }
+                emit("    add     rsp, 8");
+            }
+            else {
+                if (is_i64) {
+                    emit("    mov     rcx, rax");
+                }
+                else {
+                    emit("    mov     ecx, eax");
+                }
+                emit("    pop     rax");
+            }
+            if (is_float) {
+                switch (node->index_assign.op) {
+                case TOK_PLUS_ASSIGN:
+                    emit(elem_type == TYPE_F32 ? "    addss   xmm0, xmm1"
+                                               : "    addsd   xmm0, xmm1");
+                    break;
+                case TOK_MINUS_ASSIGN:
+                    emit(elem_type == TYPE_F32 ? "    subss   xmm0, xmm1"
+                                               : "    subsd   xmm0, xmm1");
+                    break;
+                case TOK_STAR_ASSIGN:
+                    emit(elem_type == TYPE_F32 ? "    mulss   xmm0, xmm1"
+                                               : "    mulsd   xmm0, xmm1");
+                    break;
+                case TOK_SLASH_ASSIGN:
+                    emit(elem_type == TYPE_F32 ? "    divss   xmm0, xmm1"
+                                               : "    divsd   xmm0, xmm1");
+                    break;
+                default: error("unknown compound assignment operator");
+                }
+            }
+            else if (is_i64) {
+                switch (node->index_assign.op) {
+                case TOK_PLUS_ASSIGN: emit("    add     rax, rcx"); break;
+                case TOK_MINUS_ASSIGN: emit("    sub     rax, rcx"); break;
+                case TOK_STAR_ASSIGN: emit("    imul    rax, rcx"); break;
+                case TOK_SLASH_ASSIGN: emit("    cqo"); emit("    idiv    rcx"); break;
+                default: error("unknown compound assignment operator");
+                }
+            }
+            else {
+                switch (node->index_assign.op) {
+                case TOK_PLUS_ASSIGN: emit("    add     eax, ecx"); break;
+                case TOK_MINUS_ASSIGN: emit("    sub     eax, ecx"); break;
+                case TOK_STAR_ASSIGN: emit("    imul    eax, ecx"); break;
+                case TOK_SLASH_ASSIGN: emit("    cdq"); emit("    idiv    ecx"); break;
+                default: error("unknown compound assignment operator");
+                }
+            }
+            emit("    pop     rdx");
+        }
+        else {
+            generate_x86_expression(node->index_assign.expression, elem_type);
+            if (is_float) {
+                emit("    sub     rsp, 8");
+                if (elem_type == TYPE_F32) {
+                    emit("    movss   DWORD PTR [rsp], xmm0");
+                }
+                else {
+                    emit("    movsd   QWORD PTR [rsp], xmm0");
+                }
+            }
+            else {
+                emit("    push    rax");
+            }
+            emit_x86_element_address(node->index_assign.name,
+                                     node->index_assign.index, node->line,
+                                     "rdx", &const_index);
+            if (is_float) {
+                if (elem_type == TYPE_F32) {
+                    emit("    movss   xmm0, DWORD PTR [rsp]");
+                }
+                else {
+                    emit("    movsd   xmm0, QWORD PTR [rsp]");
+                }
+                emit("    add     rsp, 8");
+            }
+            else {
+                emit("    pop     rax");
+            }
+        }
+        emit_x86_store_element(elem_type, local->pointer_depth);
         break;
     }
 

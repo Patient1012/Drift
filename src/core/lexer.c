@@ -342,6 +342,8 @@ void next_token(void) {
         case '?': token.type = TOK_QUESTION; return;
         case ':': token.type = TOK_COLON;  return;
         case '!': token.type = TOK_BANG;   return;
+        case '[': token.type = TOK_LBRACKET; return;
+        case ']': token.type = TOK_RBRACKET; return;
         default:
             error("unexpected character '%c'", c);
         }
@@ -411,6 +413,8 @@ const char *token_type_name(DriftTokenType type) {
     case TOK_QUESTION: return "?";
     case TOK_COLON:  return ":";
     case TOK_BANG:   return "!";
+    case TOK_LBRACKET: return "[";
+    case TOK_RBRACKET: return "]";
     case TOK_EOF:    return "end of file";
     }
     return "unknown token";

@@ -218,6 +218,172 @@ static void emit_arm_float_compare(DriftTokenType op, Type float_type) {
     }
 }
 
+/* Materialise a 32-bit unsigned immediate in a 64-bit register. */
+static void emit_arm_load_imm(const char *reg, unsigned int value) {
+    emit("    movz    %s, #%u", reg, value & 0xFFFFu);
+    if (value >> 16) {
+        emit("    movk    %s, #%u, lsl #16", reg, (value >> 16) & 0xFFFFu);
+    }
+}
+
+/*
+ * Compute the address of array[index] into x9 (or another register when
+ * requested). Constant indices are folded into the frame offset; dynamic
+ * indices are scaled by the packed element size at runtime.
+ */
+static struct Local *emit_arm_element_address(const char *name,
+                                              struct ASTNode *index,
+                                              int line, const char *addr_reg,
+                                              int *const_index_out) {
+    struct Local *local = resolve_array_index(name, index, line, const_index_out);
+
+    if (*const_index_out >= 0) {
+        int addr_offset = local->offset -
+                          (*const_index_out) * local->element_size;
+        emit_arm_load_imm("x11", (unsigned int)addr_offset);
+        emit("    sub     x9, x29, x11");
+    }
+    else {
+        generate_arm_expression(index, TYPE_I32);
+        emit("    sxtw    x10, w0");
+        emit_arm_load_imm("x11", (unsigned int)local->element_size);
+        emit("    mul     x10, x10, x11");
+        emit_arm_load_imm("x11", (unsigned int)local->offset);
+        emit("    sub     x9, x29, x11");
+        emit("    add     x9, x9, x10");
+    }
+    if (strcmp(addr_reg, "x9") != 0) {
+        emit("    mov     %s, x9", addr_reg);
+    }
+    return local;
+}
+
+/* Load one array element from [x9] into w0/x0 or s0/d0. */
+static void emit_arm_load_element(Type type, int pointer_depth) {
+    if (pointer_depth > 0) {
+        emit("    ldr     x0, [x9]");
+        return;
+    }
+    switch (type) {
+    case TYPE_F64:
+        emit("    ldr     d0, [x9]");
+        break;
+    case TYPE_F32:
+        emit("    ldr     s0, [x9]");
+        break;
+    case TYPE_I16:
+        emit("    ldrsh   w0, [x9]");
+        break;
+    case TYPE_UI16:
+        emit("    ldrh    w0, [x9]");
+        break;
+    case TYPE_I8:
+    case TYPE_CHAR:
+        emit("    ldrsb   w0, [x9]");
+        break;
+    case TYPE_UI8:
+    case TYPE_BOOL:
+        emit("    ldrb    w0, [x9]");
+        break;
+    case TYPE_I64:
+    case TYPE_STR:
+        emit("    ldr     x0, [x9]");
+        break;
+    default:
+        emit("    ldr     w0, [x9]");
+        break;
+    }
+}
+
+/* Store one array element from w0/x0 or s0/d0 into [x9]. */
+static void emit_arm_store_element(Type type, int pointer_depth) {
+    if (pointer_depth > 0) {
+        emit("    str     x0, [x9]");
+        return;
+    }
+    switch (type) {
+    case TYPE_F64:
+        emit("    str     d0, [x9]");
+        break;
+    case TYPE_F32:
+        emit("    str     s0, [x9]");
+        break;
+    case TYPE_I8:
+    case TYPE_UI8:
+    case TYPE_CHAR:
+    case TYPE_BOOL:
+        emit("    strb    w0, [x9]");
+        break;
+    case TYPE_I16:
+    case TYPE_UI16:
+        emit("    strh    w0, [x9]");
+        break;
+    case TYPE_I64:
+    case TYPE_STR:
+        emit("    str     x0, [x9]");
+        break;
+    default:
+        emit("    str     w0, [x9]");
+        break;
+    }
+}
+
+/* Zero-initialise the whole array (omitted initializers stay zero). */
+static void emit_arm_zero_array(struct Local *local) {
+    int label_start = new_label();
+    int label_end = new_label();
+    int size = local->array_length * local->element_size;
+
+    emit_arm_load_imm("x11", (unsigned int)local->offset);
+    emit("    sub     x9, x29, x11");
+    emit("    mov     x10, #0");
+    emit_arm_load_imm("x11", (unsigned int)size);
+    emit(".L%d:", label_start);
+    emit("    cmp     x10, x11");
+    emit("    b.hs    .L%d", label_end);
+    emit("    strb    wzr, [x9, x10]");
+    emit("    add     x10, x10, #1");
+    emit("    b       .L%d", label_start);
+    emit(".L%d:", label_end);
+}
+
+static void emit_arm_array_initializer(struct Local *local,
+                                       struct ASTNode *init) {
+    int i;
+    emit_arm_zero_array(local);
+    for (i = 0; i < init->array_init.count; i++) {
+        int addr_offset = local->offset - i * local->element_size;
+        int is_float = local->pointer_depth == 0 && is_float_type(local->type);
+
+        generate_arm_expression(init->array_init.elements[i], local->type);
+        if (is_float) {
+            if (local->type == TYPE_F32) {
+                emit("    str     s0, [sp, #-16]!");
+            }
+            else {
+                emit("    str     d0, [sp, #-16]!");
+            }
+        }
+        else {
+            emit("    str     x0, [sp, #-16]!");
+        }
+        emit_arm_load_imm("x11", (unsigned int)addr_offset);
+        emit("    sub     x9, x29, x11");
+        if (is_float) {
+            if (local->type == TYPE_F32) {
+                emit("    ldr     s0, [sp], #16");
+            }
+            else {
+                emit("    ldr     d0, [sp], #16");
+            }
+        }
+        else {
+            emit("    ldr     x0, [sp], #16");
+        }
+        emit_arm_store_element(local->type, local->pointer_depth);
+    }
+}
+
 /* Materialise an integer constant (literal or enumerator) and convert. */
 static void emit_arm_int_constant(int value, Type wanted) {
     if (wanted == TYPE_I64) {
@@ -402,6 +568,48 @@ static void generate_arm_expression(struct ASTNode *node, Type wanted) {
                      node->namespace_access.name);
         }
         emit_arm_load_local(local, wanted);
+        break;
+    }
+
+    case NODE_INDEX: {
+        struct ASTNode *base = node->index.base;
+        int const_index;
+        struct Local *local;
+        if (!base || base->type != NODE_IDENTIFIER) {
+            error_at(node->line, "array subscript requires a variable");
+        }
+        local = emit_arm_element_address(base->identifier.name,
+                                         node->index.index, node->line,
+                                         "x9", &const_index);
+        emit_arm_load_element(local->type, local->pointer_depth);
+        if (local->pointer_depth == 0) {
+            emit_arm_convert(local->type, wanted);
+        }
+        break;
+    }
+
+    case NODE_ADDR: {
+        if (node->unary.operand->type == NODE_IDENTIFIER) {
+            struct Local *local = find_local(node->unary.operand->identifier.name);
+            if (!local) {
+                error_at(node->line, "undefined variable '%s'",
+                         node->unary.operand->identifier.name);
+            }
+            emit_arm_load_imm("x10", (unsigned int)local->offset);
+            emit("    sub     x0, x29, x10");
+        } else if (node->unary.operand->type == NODE_INDEX) {
+            struct ASTNode *index_node = node->unary.operand;
+            struct ASTNode *base = index_node->index.base;
+            int const_index;
+            if (!base || base->type != NODE_IDENTIFIER) {
+                error_at(node->line, "array subscript requires a variable");
+            }
+            emit_arm_element_address(base->identifier.name,
+                                     index_node->index.index, node->line,
+                                     "x0", &const_index);
+        } else {
+            error_at(node->line, "address-of requires a local variable");
+        }
         break;
     }
 
@@ -671,8 +879,21 @@ static void generate_arm_statement(struct ASTNode *node) {
         struct Local *local = add_local_desc(node->var_decl.name, node->var_decl.type,
                                              node->var_decl.pointer_depth,
                                              node->var_decl.is_heap,
-                                             node->var_decl.struct_index);
-        if (node->var_decl.initializer) {
+                                             node->var_decl.struct_index,
+                                             node->var_decl.array_length);
+        if (local->array_length > 0) {
+            if (node->var_decl.initializer) {
+                if (node->var_decl.initializer->type != NODE_ARRAY_INIT) {
+                    error_at(node->line, "expected an initializer list for array '%s'",
+                             node->var_decl.name);
+                }
+                emit_arm_array_initializer(local, node->var_decl.initializer);
+            }
+            else {
+                emit_arm_zero_array(local);
+            }
+        }
+        else if (node->var_decl.initializer) {
             generate_arm_expression(node->var_decl.initializer, local->type);
             emit_arm_store_local(local);
         }
@@ -915,6 +1136,128 @@ static void generate_arm_statement(struct ASTNode *node) {
                 emit_arm_store_local(local);
             }
         }
+        break;
+    }
+
+    case NODE_INDEX_ASSIGN: {
+        int const_index;
+        struct Local *local = resolve_array_index(node->index_assign.name,
+                                                 node->index_assign.index,
+                                                 node->line, &const_index);
+        Type elem_type = local->type;
+        int is_compound = node->index_assign.op != TOK_ASSIGN;
+        int is_float = local->pointer_depth == 0 && is_float_type(elem_type);
+        int is_i64 = local->pointer_depth == 0 && elem_type == TYPE_I64;
+
+        if (is_compound) {
+            emit_arm_element_address(node->index_assign.name,
+                                     node->index_assign.index, node->line,
+                                     "x9", &const_index);
+            emit_arm_load_element(elem_type, local->pointer_depth);
+            emit("    str     x9, [sp, #-16]!");
+            if (is_float) {
+                if (elem_type == TYPE_F32) {
+                    emit("    str     s0, [sp, #-16]!");
+                }
+                else {
+                    emit("    str     d0, [sp, #-16]!");
+                }
+            }
+            else if (is_i64) {
+                emit("    str     x0, [sp, #-16]!");
+            }
+            else {
+                emit("    str     w0, [sp, #-16]!");
+            }
+            generate_arm_expression(node->index_assign.expression, elem_type);
+            if (is_float) {
+                if (elem_type == TYPE_F32) {
+                    emit("    fmov    s1, s0");
+                    emit("    ldr     s0, [sp], #16");
+                }
+                else {
+                    emit("    fmov    d1, d0");
+                    emit("    ldr     d0, [sp], #16");
+                }
+            }
+            else if (is_i64) {
+                emit("    mov     x1, x0");
+                emit("    ldr     x0, [sp], #16");
+            }
+            else {
+                emit("    mov     w1, w0");
+                emit("    ldr     w0, [sp], #16");
+            }
+            if (is_float) {
+                switch (node->index_assign.op) {
+                case TOK_PLUS_ASSIGN:
+                    emit(elem_type == TYPE_F32 ? "    fadd    s0, s0, s1"
+                                               : "    fadd    d0, d0, d1");
+                    break;
+                case TOK_MINUS_ASSIGN:
+                    emit(elem_type == TYPE_F32 ? "    fsub    s0, s0, s1"
+                                               : "    fsub    d0, d0, d1");
+                    break;
+                case TOK_STAR_ASSIGN:
+                    emit(elem_type == TYPE_F32 ? "    fmul    s0, s0, s1"
+                                               : "    fmul    d0, d0, d1");
+                    break;
+                case TOK_SLASH_ASSIGN:
+                    emit(elem_type == TYPE_F32 ? "    fdiv    s0, s0, s1"
+                                               : "    fdiv    d0, d0, d1");
+                    break;
+                default: error("unknown compound assignment operator");
+                }
+            }
+            else if (is_i64) {
+                switch (node->index_assign.op) {
+                case TOK_PLUS_ASSIGN: emit("    add     x0, x0, x1"); break;
+                case TOK_MINUS_ASSIGN: emit("    sub     x0, x0, x1"); break;
+                case TOK_STAR_ASSIGN: emit("    mul     x0, x0, x1"); break;
+                case TOK_SLASH_ASSIGN: emit("    sdiv    x0, x0, x1"); break;
+                default: error("unknown compound assignment operator");
+                }
+            }
+            else {
+                switch (node->index_assign.op) {
+                case TOK_PLUS_ASSIGN: emit("    add     w0, w0, w1"); break;
+                case TOK_MINUS_ASSIGN: emit("    sub     w0, w0, w1"); break;
+                case TOK_STAR_ASSIGN: emit("    mul     w0, w0, w1"); break;
+                case TOK_SLASH_ASSIGN: emit("    sdiv    w0, w0, w1"); break;
+                default: error("unknown compound assignment operator");
+                }
+            }
+            emit("    ldr     x9, [sp], #16");
+        }
+        else {
+            generate_arm_expression(node->index_assign.expression, elem_type);
+            if (is_float) {
+                if (elem_type == TYPE_F32) {
+                    emit("    str     s0, [sp, #-16]!");
+                }
+                else {
+                    emit("    str     d0, [sp, #-16]!");
+                }
+            }
+            else {
+                emit("    str     x0, [sp, #-16]!");
+            }
+            emit_arm_element_address(node->index_assign.name,
+                                     node->index_assign.index, node->line,
+                                     "x9", &const_index);
+            if (is_float) {
+                if (elem_type == TYPE_F32) {
+                    emit("    ldr     s0, [sp], #16");
+                }
+                else {
+                    emit("    ldr     d0, [sp], #16");
+                }
+            }
+            else {
+                emit("    ldr     x0, [sp], #16");
+            }
+        }
+        emit_arm_store_element(elem_type, local->pointer_depth);
         break;
     }
 
